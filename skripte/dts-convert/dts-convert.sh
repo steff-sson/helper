@@ -188,7 +188,7 @@ while IFS= read -r -d '' f; do
     # ── SCHRITT 2: mkvmerge – Video + Untertitel aus Original, Audio aus .mka ─
     mkvmerge -o "$tmp_mkv" \
       --no-audio "$f" \
-      "$tmp_mka" 2>&1 > "$HOME/tmp/dts-mkvmerge.tmp"
+      "$tmp_mka" > "$HOME/tmp/dts-mkvmerge.tmp" 2>&1
     mkvmerge_exit=$?
 
     if [ "$mkvmerge_exit" -ne 0 ]; then

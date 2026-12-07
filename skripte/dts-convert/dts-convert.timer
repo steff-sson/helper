@@ -1,5 +1,5 @@
 [Unit]
-Description=dts-convert Service
+Description=dts-convert Timer
 
 [Timer]
 OnCalendar=*-*-* 05:30:00
