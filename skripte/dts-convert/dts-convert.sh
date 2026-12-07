@@ -26,8 +26,11 @@ command -v lsof      >/dev/null 2>&1 || { echo "lsof nicht installiert!";     ex
 command -v setfattr  >/dev/null 2>&1 || { echo "attr nicht installiert! (pacman -S attr)"; exit 1; }
 command -v getfattr  >/dev/null 2>&1 || { echo "attr nicht installiert! (pacman -S attr)"; exit 1; }
 
+# Temp-/Lock-Dateien in ~/tmp (Konvention, nie /tmp)
+mkdir -p "$HOME/tmp"
+
 # Lockfile gegen Doppelstart
-lockfile="/tmp/dts-convert.lock"
+lockfile="$HOME/tmp/dts-convert.lock"
 [ -f "$lockfile" ] && { echo "Skript läuft bereits – Abbruch."; exit 1; }
 touch "$lockfile"
 
@@ -167,14 +170,14 @@ while IFS= read -r -d '' f; do
       [.codec_name, (.tags.title // ""), (.tags.language // "und")] | @tsv')
 
     ffmpeg "${ffmpeg_args[@]}" "$tmp_mka" 2>&1 \
-      | grep -iv "mjpeg" > /tmp/dts-ffmpeg.tmp
+      | grep -iv "mjpeg" > "$HOME/tmp/dts-ffmpeg.tmp"
     ffmpeg_exit=${PIPESTATUS[0]}
 
-    if [ "$ffmpeg_exit" -ne 0 ] || grep -qi "error\|corrupt\|invalid" /tmp/dts-ffmpeg.tmp; then
+    if [ "$ffmpeg_exit" -ne 0 ] || grep -qi "error\|corrupt\|invalid" "$HOME/tmp/dts-ffmpeg.tmp"; then
       echo "$(ts): WARNUNG – ffmpeg meldete Fehler/Warnungen für $f" >> "$log"
-      cat /tmp/dts-ffmpeg.tmp >> "$log"
+      cat "$HOME/tmp/dts-ffmpeg.tmp" >> "$log"
     fi
-    rm -f /tmp/dts-ffmpeg.tmp
+    rm -f "$HOME/tmp/dts-ffmpeg.tmp"
 
     if [ "$ffmpeg_exit" -ne 0 ] || [ ! -f "$tmp_mka" ]; then
       echo "$(ts): FEHLER – ffmpeg Audio-Encode fehlgeschlagen (Exit $ffmpeg_exit) für $f" >> "$log"
@@ -185,17 +188,17 @@ while IFS= read -r -d '' f; do
     # ── SCHRITT 2: mkvmerge – Video + Untertitel aus Original, Audio aus .mka ─
     mkvmerge -o "$tmp_mkv" \
       --no-audio "$f" \
-      "$tmp_mka" 2>&1 > /tmp/dts-mkvmerge.tmp
+      "$tmp_mka" 2>&1 > "$HOME/tmp/dts-mkvmerge.tmp"
     mkvmerge_exit=$?
 
     if [ "$mkvmerge_exit" -ne 0 ]; then
       echo "$(ts): FEHLER – mkvmerge fehlgeschlagen (Exit $mkvmerge_exit) für $f" >> "$log"
-      cat /tmp/dts-mkvmerge.tmp >> "$log"
-      rm -f /tmp/dts-mkvmerge.tmp "$tmp_mka" "$tmp_mkv"
+      cat "$HOME/tmp/dts-mkvmerge.tmp" >> "$log"
+      rm -f "$HOME/tmp/dts-mkvmerge.tmp" "$tmp_mka" "$tmp_mkv"
       tmp_mka=""; tmp_mkv=""
       continue
     fi
-    rm -f /tmp/dts-mkvmerge.tmp
+    rm -f "$HOME/tmp/dts-mkvmerge.tmp"
 
     # Korruptionsschutz: Output suspekt klein?
     new_size=$(stat -c%s -- "$tmp_mkv")

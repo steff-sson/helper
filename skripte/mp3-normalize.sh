@@ -195,6 +195,7 @@ main() {
     fi
 
     check_deps
+    mkdir -p "$HOME/tmp"
 
     # --- Lockfile mechanism (optional, only when NORMALIZE_LOCKFILE is set) ---
     if [ -n "$NORMALIZE_LOCKFILE" ]; then
@@ -234,7 +235,7 @@ main() {
 
     # --- Phase 1: Check-Phase ---
     local encode_list
-    encode_list=$(mktemp /tmp/normalize-encode-list-XXXXXX.txt)
+    encode_list=$(mktemp "$HOME/tmp/normalize-encode-list-XXXXXX.txt")
     trap 'rm -f "${encode_list:-}" "${NORMALIZE_LOCKFILE:-}"' EXIT
 
     local queued=0
@@ -337,7 +338,7 @@ main() {
 
         # Parallel encode — stats via file counting (subshells can't modify parent vars)
         local encode_log
-        encode_log=$(mktemp /tmp/normalize-encode-log-XXXXXX.txt)
+        encode_log=$(mktemp "$HOME/tmp/normalize-encode-log-XXXXXX.txt")
         xargs -0 -P 3 -n 1 -I {} bash -c 'reencode_file "$@"' _ {} < "$encode_list" | tee "$encode_log" || true
         STATS_CONVERTED=$queued
         STATS_ERRORS=$(grep -c "FFMPEG FAILED" "$encode_log" 2>/dev/null) || STATS_ERRORS=0
