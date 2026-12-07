@@ -4,7 +4,7 @@ Kleine Hilfsskripte und -programme, die den Alltag (eines Media-Servers) erleich
 ## hooks
 Pacman Hooks können vor, während oder nach der Installation von Paketen mit Pacman ausgeführt werden.
 ### pkglists
-Dieses Hook schreibt eine aktuelle Liste installierter Pakte nach /home/pkglist.txt sowie home/pkglist-AUR.txt.
+Dieser Hook schreibt nach jeder Transaktion eine aktuelle Liste der explizit installierten Pakete (ohne Abhängigkeiten) nach `/home/pkglist.txt` sowie die Liste der AUR-/fremden Pakete nach `/home/pkglist-AUR.txt`.
 
 siehe [archwiki](https://wiki.archlinux.org/title/Pacman#Hooks))
 #### Installation
@@ -48,13 +48,11 @@ Konfigurationsdatei für [https://github.com/kdave/btrfsmaintenance](btrfsmainte
 sudo systemctl enable btrfs-balance.timer && sudo systemctl enable btrfs-scrub.timer && sudo systemctl enable btrfs-trim.timer
 ```
 
-Hier die aktualisierte README:
-
 ***
 
 ## Skripte
 ### dts-convert
-Ein Skript, das in einem konfigurierbaren Ordner rekursiv nach `*.mkv`-Dateien sucht, die eine **DTS- oder Dolby TrueHD-Tonspur** enthalten, und diese per `ffmpeg` verlustarm in **AC3 (640k)** umwandelt. Alle anderen Tonspuren (AC3, EAC3, AAC, Opus) bleiben unverändert. Konvertierte Spuren werden automatisch umbenannt: `Originaltitel (AC3 Reencode)`. Inklusive Logging mit Größenvergleich (Ersparnis in Byte und Prozent).
+Ein Skript, das in einem konfigurierbaren Ordner rekursiv nach `*.mkv`-Dateien sucht, die eine **DTS-, Dolby TrueHD- oder Opus-Tonspur** enthalten, und diese per `ffmpeg` verlustarm in **AC3 (640k)** umwandelt. Alle anderen Tonspuren (AC3, EAC3, AAC) bleiben unverändert. Konvertierte Spuren werden automatisch umbenannt: `Originaltitel (AC3 Reencode)`. Inklusive Logging mit Größenvergleich (Ersparnis in Byte und Prozent).
 
 #### Installation
 Das Skript wird über einen Systemd-Timer täglich aufgerufen.
@@ -140,21 +138,22 @@ Beide Skripte sind per Systemd-Timer automatisierbar.
 (Pfad zu den Skripten)
 
 ```
-nano skripte/logwatch/log-daily.service
-nano skripte/logwatch/log-weekly.service
+nano skripte/logwatch/logwatch-daily.service
+nano skripte/logwatch/logwatch-weekly.service
 ```
 
 **Kopiere die Systemd-Services und -Timer**
 
 ```
-sudo cp skripte/logwatch/*.service /etc/systemd/system/
-sudo cp skripte/logwatch/*.timer /etc/systemd/system/
+sudo cp skripte/logwatch/logwatch-*.service /etc/systemd/system/
+sudo cp skripte/logwatch/logwatch-*.timer /etc/systemd/system/
 ```
 
 **Installiere die Systemd-Timer**
 
 ```
-sudo systemctl enable --now log-daily.timer
-sudo systemctl enable --now log-weekly.timer
+sudo systemctl enable --now logwatch-daily.timer
+sudo systemctl enable --now logwatch-weekly.timer
 ```
-```
+
+Zeitplan: `logwatch-daily` täglich 09:00, `logwatch-weekly` montags 09:30.
