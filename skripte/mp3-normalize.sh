@@ -44,7 +44,7 @@ check_deps() {
 # Outputs key=value pairs: sample_rate, bit_rate, vbr, has_apic, id3_size
 analyze_mp3() {
     python3 -c "
-import json, struct, sys
+import json, sys
 
 ffprobe = json.load(sys.stdin)
 path = sys.argv[1]
@@ -89,8 +89,7 @@ try:
                 f.seek(xing_off)
                 marker = f.read(4)
                 if marker in (b'Xing', b'Info'):
-                    flags = struct.unpack('>I', f.read(4))[0]
-                    vbr = 'vbr' if (flags & 0x01) else 'cbr'
+                    vbr = 'vbr' if marker == b'Xing' else 'cbr'
                 elif marker == b'VBRI':
                     vbr = 'vbr'
 except Exception:
@@ -140,7 +139,7 @@ reencode_file() {
     log "  ENCODE: $basename (${size_before} bytes)"
 
     if ffmpeg -v error -i "$input" -map 0:a \
-        -c:a libmp3lame -b:a "$LAME_BITRATE" \
+        -c:a libmp3lame -b:a "$LAME_BITRATE" -minrate "$LAME_BITRATE" -maxrate "$LAME_BITRATE" \
         -map_metadata -1 -ar "$TARGET_SAMPLE_RATE" -ac 2 \
         -y "$tmp" 2>/dev/null; then
 
@@ -204,7 +203,7 @@ main() {
             exit 0
         fi
         touch "$NORMALIZE_LOCKFILE"
-        trap 'rm -f "$NORMALIZE_LOCKFILE"' EXIT
+        trap 'rm -f "${NORMALIZE_LOCKFILE:-}"' EXIT
     fi
 
     STATS_SKIPPED=0
@@ -236,7 +235,7 @@ main() {
     # --- Phase 1: Check-Phase ---
     local encode_list
     encode_list=$(mktemp /tmp/normalize-encode-list-XXXXXX.txt)
-    trap 'rm -f "$encode_list" "$NORMALIZE_LOCKFILE"' EXIT
+    trap 'rm -f "${encode_list:-}" "${NORMALIZE_LOCKFILE:-}"' EXIT
 
     local queued=0
     local count=0
@@ -333,7 +332,7 @@ main() {
         log "============================================="
 
         # Export variables and function for subprocesses
-        export LAME_BITRATE TARGET_SAMPLE_RATE NORMALIZE_LOCKFILE NORMALIZE_XATTR
+        export LAME_BITRATE TARGET_SAMPLE_RATE NORMALIZE_LOCKFILE NORMALIZE_XATTR XATTR_NAME
         export -f reencode_file set_cached_mtime log err
 
         # Parallel encode — stats via file counting (subshells can't modify parent vars)
