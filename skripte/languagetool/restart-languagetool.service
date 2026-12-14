@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart LanguageTool Docker container
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/stef/docker
+ExecStart=/usr/bin/docker compose restart languagetool

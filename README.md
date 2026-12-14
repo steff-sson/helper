@@ -207,3 +207,29 @@ systemctl --user enable --now restart-duplicati.timer
 ```
 
 Zeitplan: Dienstag 09:00, `Persistent=true`. Voraussetzung: Linger (siehe log-daily).
+
+### languagetool
+`restart-languagetool` startet den LanguageTool-Container täglich um 03:00 neu (`docker compose restart languagetool` in `~/docker`).
+
+#### Installation
+
+```
+cp skripte/languagetool/restart-languagetool.service skripte/languagetool/restart-languagetool.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now restart-languagetool.timer
+```
+
+Voraussetzung: Linger (siehe log-daily).
+
+### webhook
+GitHub-Webhook-Server (`adnanh/webhook`, Port 9002) für den Blog-Build. Hooks: `~/docker/admin/webhook/blog/hooks.json`.
+
+#### Installation
+
+```
+cp skripte/webhook/webhook.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now webhook.service
+```
+
+Voraussetzung: Linger (siehe log-daily).

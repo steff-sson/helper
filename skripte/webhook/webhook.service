@@ -1,0 +1,12 @@
+[Unit]
+Description=GitHub Webhook Server (Blog-Build, Port 9002)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/stef/docker/admin/webhook/blog
+ExecStart=/usr/bin/webhook -hooks /home/stef/docker/admin/webhook/blog/hooks.json -verbose -port 9002
+Restart=always
+
+[Install]
+WantedBy=default.target
