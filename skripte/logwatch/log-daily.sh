@@ -1,14 +1,48 @@
 #!/bin/bash
 # /opt/logwatch/log-analyse.sh
-# Tägliche Log-Analyse: Docker-Container + journalctl
-# Version 5 – mit Noise-Filtern, Farben, systemd-Timer-ready
+# Tägliche Log-Analyse: Docker-Container + journalctl + Backup-/Security-Collector
+# Version 6 – normalisierte Muster (uniq auf Muster statt Rohzeile), JSON-Ausgabe (schema 1, siehe SCHEMA.md)
+set -u
 
+# ── Zeit & Pfade ───────────────────────────────────────────────────
 DATE=$(date +%Y-%m-%d)
-OUTPUT_DIR="/home/$USER/logwatch"
+NOW_EPOCH=$(date +%s)
+NOW_ISO=$(date --iso-8601=seconds)
+HOST=$(hostname -s)
+OUTPUT_DIR="${LOGWATCH_OUTPUT_DIR:-$HOME/logwatch}"
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_FILE="$OUTPUT_DIR/${DATE}.txt"
+JSON_FILE="$OUTPUT_DIR/${DATE}.json"
 DOCKER_SINCE=$(date -d "yesterday" --iso-8601=seconds)
-SINCE="yesterday"
+SINCE_EPOCH=$(date -d "$DOCKER_SINCE" +%s)
+SINCE_NGINX=$(date -d "$DOCKER_SINCE" +%Y%m%d%H%M%S)
+CS_SINCE="$(( (NOW_EPOCH - SINCE_EPOCH + 3599) / 3600 ))h"
+SINCE="yesterday"   # journalctl-Fenster (unverändert zur bisherigen .txt)
+
+# ── Konstanten: Schwellwerte, Container, Pfade ─────────────────────
+PAPERLESS_UNITS="paperless-backup.service paperless-backup-db.service"
+PAPERLESS_MAX_AGE_H=26
+BTRFS_UNITS="btrfs-scrub btrfs-balance"
+BTRFS_MAX_AGE_H=840
+SYNCTHING_DEVICE_MAX_AGE_H=72
+DUPLICATI_CONTAINER=duplicati
+DUPLICATI_DB=/config/Duplicati-server.sqlite
+DUPLICATI_FALLBACK_H=36
+DUPLICATI_FACTOR=1.5
+SYNCTHING_CONTAINER=syncthing
+CROWDSEC_CONTAINER=crowdsec
+AUTHELIA_CONTAINER=authelia
+SWAG_LOG_DIR="$HOME/docker/admin/swag/log/nginx"
+SSH_UNIT=sshd.service
+COLLECTORS="containers container_health journal paperless duplicati btrfs syncthing crowdsec authelia swag ssh ports"
+PATTERN_MAX=50            # JSON: Muster je Container
+JOURNAL_PATTERN_MAX=100   # JSON: Muster journal
+CONTAINER_SHOW=5          # Terminal/.txt: Top-N je Container
+JOURNAL_SHOW=10           # Terminal/.txt: Top-N journal
+SAMPLE_MAX=300            # max Zeichen je sample
+CROWDSEC_TOP=5
+SWAG_TOP_IPS=10
+AUTHELIA_MAX=50
 
 # ── Container-Gruppen ──────────────────────────────────────────────
 CRITICAL="homeassistant vaultwarden authelia nextcloud nextcloud-redis wireguard crowdsec mariadb swag"
@@ -23,6 +57,7 @@ APPS="mealie karakeep-web karakeep-chrome karakeep-meilisearch \
       mcp-vault nextcloud-mcp open-design"
 
 ALL_CONTAINERS="$CRITICAL $MEDIA $PAPERLESS $AI_VOICE $INFRA $APPS"
+read -r -a ALL_ARR <<< "$ALL_CONTAINERS"
 
 # ── Noise-Filter ───────────────────────────────────────────────────
 GLOBAL_NOISE="kex_exchange|preauth|blob data|Connection reset|\
@@ -58,6 +93,8 @@ dbus|system_bus_socket|\
 xdg-desktop|bash completions|\
 log_error ="
 
+ERR_RE='error|fatal|critical|exception|failed|crash|panic|refused|denied|killed|oom'
+
 # ── Farben (nur im Terminal, nicht in Datei) ───────────────────────
 if [ -t 1 ]; then
   RED='\033[0;31m'
@@ -68,41 +105,498 @@ else
   RED='' GREEN='' YELLOW='' NC=''
 fi
 
-# ── Output-Dateien initialisieren ──────────────────────────────────
-> "$OUTPUT_FILE"
+# ── Arbeitsverzeichnis (Temp unter ~/tmp, wird beim Exit entfernt) ─
+mkdir -p "$HOME/tmp"
+WORK=$(mktemp -d "$HOME/tmp/logwatch-run.XXXXXX") || { echo "mktemp fehlgeschlagen" >&2; exit 1; }
+chmod 700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/containers"
+: > "$WORK/collector_errors"
 
-TOTAL_ERRORS=0
-SUMMARY=""
-SKIPPED=""
+# ── Normalisierung (awk, gawk) ─────────────────────────────────────
+# Eingabe je Zeile: P1<TAB>P2<TAB>Rohnachricht (keine Tabs in Rohnachricht)
+# Ausgabe je Muster: count<TAB>P1<TAB>P2<TAB>pattern<TAB>sample
+# shellcheck disable=SC2016  # awk-Programm, bewusst single-quoted
+NORM_AWK='
+function norm(s) {
+  gsub(/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.,]+(Z|[-+][0-9]{2}:?[0-9]{2})?/, "<ts>", s)
+  gsub(/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/, "<uuid>", s)
+  gsub(/([0-9]{1,3}\.){3}[0-9]{1,3}/, "<ip>", s)
+  gsub(/[0-9A-Fa-f:]*::[0-9A-Fa-f:]*/, "<ip>", s)
+  gsub(/[0-9A-Fa-f]{8,}/, "<hex>", s)
+  gsub(/[0-9]+/, "<n>", s)
+  return s
+}
+BEGIN { FS = "\t" }
+{
+  p1 = $1
+  p2 = $2
+  msg = substr($0, length(p1) + length(p2) + 3)
+  key = p1 "\t" p2 "\t" norm(msg)
+  cnt[key]++
+  if (!(key in smp)) smp[key] = substr(msg, 1, smax)
+}
+END {
+  for (k in cnt) printf "%d\t%s\t%s\n", cnt[k], k, smp[k]
+}
+'
 
-# ── Hilfsfunktion: Container prüfen ───────────────────────────────
+# ── Hilfsfunktionen ────────────────────────────────────────────────
+# Zeilen aus Musterdatei (count|P1|P2|pattern|sample) anzeigen: show_rows DATEI N
+show_rows() {
+  head -n "$2" "$1" | awk -F'\t' '{ printf "%6d %s\n", $1, $5 }'
+}
+
+# status_json NAME STATUS [FEHLER]
+status_json() {
+  jq -cn --arg s "$2" --arg e "${3:-}" \
+    '{status: $s, error: (if $e == "" then null else $e end)}' > "$WORK/$1.status"
+}
+
+# Collector-Lauf: Funktion liefert JSON-Daten auf stdout; Fehler -> Default + status error
+run_collector() {
+  local name=$1 default=$2 fn=$3 data reason
+  if data=$("$fn" 2>"$WORK/$name.err") && jq -e . >/dev/null 2>&1 <<< "$data"; then
+    printf '%s\n' "$data" > "$WORK/$name.data"
+    status_json "$name" ok
+  else
+    reason=$(head -n 1 "$WORK/$name.err" 2>/dev/null | head -c 200)
+    [ -z "$reason" ] && reason="Ausgabe leer oder ungültig"
+    printf '%s\n' "$default" > "$WORK/$name.data"
+    status_json "$name" error "$reason"
+    echo "$name: $reason" >> "$WORK/collector_errors"
+  fi
+}
+
+# sd_get PROPS KEY -> Wert aus "systemctl show"-Ausgabe
+sd_get() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+
+# sd_epoch "Mon 2026-12-14 06:30:28 CET" -> epoch (leer bei leer/unparsbar)
+sd_epoch() { [ -n "$1" ] && date -d "$1" +%s 2>/dev/null; }
+
+# age_h_of EPOCH -> Alter in Stunden (1 Nachkommastelle)
+age_h_of() { awk -v n="$NOW_EPOCH" -v e="$1" 'BEGIN { x = (n - e) / 3600; if (x < 0) x = 0; printf "%.1f", x }'; }
+
+# age_status AGE_H THRESHOLD_H -> ok|stale|unknown
+age_status() {
+  if [ -z "$1" ]; then
+    echo unknown
+  elif awk -v a="$1" -v t="$2" 'BEGIN { exit !(a > t) }'; then
+    echo stale
+  else
+    echo ok
+  fi
+}
+
+# svc_status RESULT AGE_H THRESHOLD_H -> ok|stale|failed|unknown
+svc_status() {
+  if [ -z "$2" ]; then
+    echo unknown
+  elif [ "$1" != success ]; then
+    echo failed
+  else
+    age_status "$2" "$3"
+  fi
+}
+
+# backup_entry SOURCE STATUS LAST_RUN LAST_SUCCESS AGE_H THRESHOLD_H|null DETAIL
+backup_entry() {
+  jq -cn --arg source "$1" --arg status "$2" --arg lr "$3" --arg ls "$4" \
+    --arg age "$5" --argjson thr "$6" --arg detail "$7" \
+    '{source: $source, status: $status,
+      last_run: (if $lr == "" then null else $lr end),
+      last_success: (if $ls == "" then null else $ls end),
+      age_h: (if $age == "" then null else ($age | tonumber) end),
+      threshold_h: $thr, detail: $detail}'
+}
+
+# json_array ELEMENTE... -> JSON-Array (leer -> [])
+json_array() {
+  if [ "$#" -eq 0 ]; then echo '[]'; else printf '%s\n' "$@" | jq -cs '.'; fi
+}
+
+# st_get PFAD -> Syncthing-REST im Container (API-Key nur innerhalb des Containers gelesen)
+st_get() {
+  docker exec "$SYNCTHING_CONTAINER" sh -c \
+    'K=$(sed -n "s:.*<apikey>\([^<]*\)</apikey>.*:\1:p" /config/config.xml); [ -n "$K" ] && wget -qT 10 -O - --header "X-API-Key: $K" "http://127.0.0.1:8384$1"' \
+    sh "$1"
+}
+
+# ── Collector: Container-Health ────────────────────────────────────
+container_health_collector() {
+  local out
+  out=$(docker inspect -f '{{.Name}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.OOMKilled}}|{{.State.ExitCode}}' "${ALL_ARR[@]}" 2>"$WORK/inspect.err")
+  if [ -z "$out" ]; then
+    echo "docker inspect: $(head -n 1 "$WORK/inspect.err")" >&2
+    return 1
+  fi
+  printf '%s\n' "$out" | jq -R -s '
+    split("\n") | map(select(length > 0) | split("|") | {
+      container: (.[0] | ltrimstr("/")),
+      restarts: (.[1] | tonumber),
+      health: .[2],
+      oom_killed: (.[3] == "true"),
+      exit_code: (.[4] | tonumber)
+    })'
+}
+
+# ── Collector: Paperless-Backups (systemd, nur lesen) ──────────────
+paperless_collector() {
+  local entries=() unit source props result exitst ts epoch iso age status last_ok
+  for unit in $PAPERLESS_UNITS; do
+    case $unit in
+      paperless-backup.service) source=paperless-export ;;
+      *) source=paperless-db ;;
+    esac
+    props=$(systemctl show "$unit" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
+    result=$(sd_get "$props" Result)
+    exitst=$(sd_get "$props" ExecMainStatus)
+    ts=$(sd_get "$props" ExecMainExitTimestamp)
+    epoch=$(sd_epoch "$ts")
+    iso=""; age=""
+    if [ -n "$epoch" ]; then
+      iso=$(date -d "@$epoch" --iso-8601=seconds)
+      age=$(age_h_of "$epoch")
+    fi
+    status=$(svc_status "$result" "$age" "$PAPERLESS_MAX_AGE_H")
+    last_ok=""
+    [ "$result" = success ] && last_ok=$iso
+    entries+=("$(backup_entry "$source" "$status" "$iso" "$last_ok" "$age" "$PAPERLESS_MAX_AGE_H" "$unit: Result=$result, ExitStatus=$exitst")")
+  done
+  json_array "${entries[@]}"
+}
+
+# ── Collector: Duplicati (Job-DB per docker cp, read-only, danach gelöscht) ──
+duplicati_collector() {
+  local dir db out rc
+  dir=$(mktemp -d "$HOME/tmp/logwatch-dup-XXXX") || return 1
+  chmod 700 "$dir"
+  db="$dir/Duplicati-server.sqlite"
+  if ! docker cp "$DUPLICATI_CONTAINER:$DUPLICATI_DB" "$db" >/dev/null 2>&1; then
+    rm -rf "$dir"
+    echo "docker cp der Duplicati-DB fehlgeschlagen" >&2
+    return 1
+  fi
+  chmod 600 "$db"
+  out=$(duplicati_read "$db")
+  rc=$?
+  rm -rf "$dir"   # Kopie der Config-DB sofort wieder entfernen
+  [ "$rc" -eq 0 ] || return "$rc"
+  printf '%s\n' "$out"
+}
+
+# duplicati_read DB -> Backup-Einträge (JSON-Array), liest nur read-only
+duplicati_read() {
+  local db=$1 jobs id name repeat_s interval_h thr last_bak last_start last_err
+  local iso_bak iso_start iso_err ep_bak age status last_ok detail mult
+  local entries=()
+
+  jobs=$(sqlite3 -readonly -separator $'\t' "$db" "SELECT ID, Name FROM Backup;") || {
+    echo "sqlite3-Abfrage Backup fehlgeschlagen" >&2
+    return 1
+  }
+
+  while IFS=$'\t' read -r id name; do
+    [ -z "$id" ] && continue
+    meta() { sqlite3 -readonly "$db" "SELECT Value FROM Metadata WHERE BackupID=$id AND Name='$1';"; }
+    last_bak=$(meta LastBackupDate)
+    last_start=$(meta LastBackupStarted)
+    last_err=$(meta LastErrorDate)
+    repeat_s=$(sqlite3 -readonly "$db" "SELECT Repeat FROM Schedule WHERE Tags='ID=$id';")
+
+    # Schwelle: Intervall × Faktor, sonst Fallback
+    interval_h=""
+    if [[ "$repeat_s" =~ ^([0-9]+)([hDWM])$ ]]; then
+      case ${BASH_REMATCH[2]} in
+        h) mult=1 ;; D) mult=24 ;; W) mult=168 ;; M) mult=720 ;;
+      esac
+      interval_h=$(( BASH_REMATCH[1] * mult ))
+      thr=$(awk -v i="$interval_h" -v f="$DUPLICATI_FACTOR" 'BEGIN { printf "%.1f", i * f }')
+    else
+      thr=$DUPLICATI_FALLBACK_H
+    fi
+
+    iso_bak=""; iso_start=""; iso_err=""; ep_bak=""; age=""
+    if [ -n "$last_bak" ]; then
+      iso_bak=$(date -u -d "$(sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3T\4:\5:\6Z/' <<< "$last_bak")" --iso-8601=seconds 2>/dev/null)
+      ep_bak=$(sd_epoch "$iso_bak")
+      [ -n "$ep_bak" ] && age=$(age_h_of "$ep_bak")
+    fi
+    [ -n "$last_start" ] && iso_start=$(date -u -d "$(sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3T\4:\5:\6Z/' <<< "$last_start")" --iso-8601=seconds 2>/dev/null)
+    [ -n "$last_err" ] && iso_err=$(date -u -d "$(sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3T\4:\5:\6Z/' <<< "$last_err")" --iso-8601=seconds 2>/dev/null)
+
+    if [ -z "$last_bak" ]; then
+      status=unknown
+    elif [ -n "$last_err" ] && [[ "$last_err" > "$last_bak" ]]; then
+      status=failed
+    else
+      status=$(age_status "$age" "$thr")
+    fi
+
+    last_ok=$iso_bak
+    detail="Schedule=${repeat_s:-?}, Schwelle=${thr} h"
+    [ -n "$iso_err" ] && [ "$status" = failed ] && detail="$detail, letzter Fehler $iso_err"
+    entries+=("$(backup_entry "duplicati:$name" "$status" "$iso_start" "$last_ok" "$age" "$thr" "$detail")")
+  done <<< "$jobs"
+
+  json_array "${entries[@]}"
+}
+
+# ── Collector: btrfs-Scrub/Balance ─────────────────────────────────
+btrfs_collector() {
+  local entries=() u props result ts tprops epoch iso age status last_ok summary detail
+  for u in $BTRFS_UNITS; do
+    props=$(systemctl show "$u.service" -p Result,ExecMainExitTimestamp) || return 1
+    result=$(sd_get "$props" Result)
+    ts=$(sd_get "$props" ExecMainExitTimestamp)
+    if [ -z "$ts" ]; then
+      tprops=$(systemctl show "$u.timer" -p LastTriggerUSec) || return 1
+      ts=$(sd_get "$tprops" LastTriggerUSec)
+    fi
+    epoch=$(sd_epoch "$ts")
+    iso=""; age=""
+    if [ -n "$epoch" ]; then
+      iso=$(date -d "@$epoch" --iso-8601=seconds)
+      age=$(age_h_of "$epoch")
+    fi
+    status=$(svc_status "$result" "$age" "$BTRFS_MAX_AGE_H")
+
+    summary=""
+    if [ -n "$epoch" ]; then
+      summary=$(journalctl -u "$u.service" --since "@$((epoch - 3600))" --until "@$((epoch + 86400))" \
+        -o cat --no-pager 2>/dev/null | grep -i 'error summary' | tail -n 1)
+    fi
+    detail="Result=$result"
+    if [ -n "$summary" ]; then
+      detail="$detail; $(printf '%s' "$summary" | head -c 200)"
+      if printf '%s' "$summary" | grep -Eq '=[1-9][0-9]*'; then
+        status=failed
+      fi
+    else
+      detail="$detail; keine Fehlerzähler im Journal"
+    fi
+    last_ok=""
+    [ "$result" = success ] && last_ok=$iso
+    entries+=("$(backup_entry "$u" "$status" "$iso" "$last_ok" "$age" "$BTRFS_MAX_AGE_H" "$detail")")
+  done
+  json_array "${entries[@]}"
+}
+
+# ── Collector: Syncthing (API-Key nur im Container) ────────────────
+syncthing_collector() {
+  local entries=() sysst cfg stats myid fid paused fst state errs err did dname lastseen
+  local epoch iso age status detail
+  sysst=$(st_get /rest/system/status) || { echo "REST system/status nicht erreichbar" >&2; return 1; }
+  cfg=$(st_get /rest/system/config) || { echo "REST system/config nicht erreichbar" >&2; return 1; }
+  stats=$(st_get /rest/stats/device) || { echo "REST stats/device nicht erreichbar" >&2; return 1; }
+  myid=$(jq -r '.myID // ""' <<< "$sysst") || return 1
+
+  while IFS=$'\t' read -r fid paused; do
+    [ -z "$fid" ] && continue
+    if [ "$paused" = true ]; then
+      entries+=("$(backup_entry "syncthing-folder:$fid" unknown "" "" "" null "pausiert")")
+      continue
+    fi
+    if ! fst=$(st_get "/rest/db/status?folder=$fid"); then
+      entries+=("$(backup_entry "syncthing-folder:$fid" unknown "" "" "" null "REST-Abfrage fehlgeschlagen")")
+      continue
+    fi
+    state=$(jq -r '.state // "?"' <<< "$fst")
+    errs=$(jq -r '.errors // 0' <<< "$fst")
+    err=$(jq -r '.error // ""' <<< "$fst" | head -c 200)
+    detail="state=$state, errors=$errs"
+    status=ok
+    if [ "$state" = error ] || [ "$errs" -gt 0 ] 2>/dev/null || [ -n "$err" ]; then
+      status=failed
+      [ -n "$err" ] && detail="$detail, $err"
+    fi
+    entries+=("$(backup_entry "syncthing-folder:$fid" "$status" "" "" "" null "$detail")")
+  done < <(jq -r '.folders[] | [.id, (.paused | tostring)] | @tsv' <<< "$cfg")
+
+  while IFS=$'\t' read -r did dname; do
+    [ -z "$did" ] && continue
+    [ -z "$dname" ] && dname="${did:0:7}"
+    lastseen=$(jq -r --arg d "$did" '.[$d].lastSeen // ""' <<< "$stats")
+    if [ -z "$lastseen" ] || [[ "$lastseen" == 1970-* ]]; then
+      entries+=("$(backup_entry "syncthing-device:$dname" unknown "" "" "" "$SYNCTHING_DEVICE_MAX_AGE_H" "nie gesehen")")
+      continue
+    fi
+    epoch=$(sd_epoch "$lastseen")
+    iso=$(date -d "@$epoch" --iso-8601=seconds)
+    age=$(age_h_of "$epoch")
+    status=$(age_status "$age" "$SYNCTHING_DEVICE_MAX_AGE_H")
+    entries+=("$(backup_entry "syncthing-device:$dname" "$status" "$iso" "$iso" "$age" "$SYNCTHING_DEVICE_MAX_AGE_H" "lastSeen")")
+  done < <(jq -r --arg me "$myid" '.devices[] | select(.deviceID != $me) | [.deviceID, (.name // "")] | @tsv' <<< "$cfg")
+
+  json_array "${entries[@]}"
+}
+
+# ── Collector: CrowdSec-Alerts (letzte 24 h) ───────────────────────
+crowdsec_collector() {
+  local raw
+  raw=$(docker exec "$CROWDSEC_CONTAINER" cscli alerts list --since "$CS_SINCE" --limit 0 -o json 2>"$WORK/cs.err") || {
+    echo "cscli: $(head -n 1 "$WORK/cs.err")" >&2
+    return 1
+  }
+  [ -z "$raw" ] && raw="[]"
+  jq -c --argjson top "$CROWDSEC_TOP" '
+    (. // []) as $a
+    | {
+        alerts: ($a | length),
+        top_scenarios: ([$a[] | .scenario // empty] | group_by(.) | map([.[0], length]) | sort_by(-.[1]) | .[0:$top]),
+        top_ips: ([$a[] | .source.value // empty] | group_by(.) | map([.[0], length]) | sort_by(-.[1]) | .[0:$top])
+      }' <<< "$raw"
+}
+
+# ── Collector: Authelia (fehlgeschlagene 1FA-Logins) ───────────────
+# Format: "Unsuccessful 1FA authentication attempt by user '<u>' and remote IP '<ip>'"
+# (Im aktuellen Log-Fenster gab es keine solchen Zeilen; Muster nicht gegen Live-Log verifiziert.)
+authelia_collector() {
+  local out
+  out=$(docker logs --since "$DOCKER_SINCE" "$AUTHELIA_CONTAINER" 2>&1) || {
+    echo "docker logs $AUTHELIA_CONTAINER fehlgeschlagen" >&2
+    return 1
+  }
+  local failed
+  failed=$(printf '%s\n' "$out" \
+    | sed -nE "s/.*Unsuccessful [^']*attempt by user '([^']*)' and remote IP '([^']*)'.*/\1\t\2/p" \
+    | sort | uniq -c | sort -nr | head -n "$AUTHELIA_MAX" \
+    | sed -E 's/^ *([0-9]+) /\1\t/')
+  jq -cn --arg f "$failed" '{failed: ($f | split("\n") | map(select(length > 0) | split("\t")
+    | {count: (.[0] | tonumber), user: .[1], ip: .[2]}))}'
+}
+
+# ── Collector: SWAG/nginx-Access-Log (Zählung, Log ohne Host-Feld → vhost "*") ──
+# shellcheck disable=SC2016  # awk-Programm, bewusst single-quoted
+SWAG_AWK='
+BEGIN {
+  split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", M, " ")
+  for (i = 1; i <= 12; i++) mon[M[i]] = sprintf("%02d", i)
+}
+match($0, /\[[0-9]+\/[A-Za-z]+\/[0-9]+:[0-9:]+ [-+][0-9]+\]/) {
+  ts = substr($0, RSTART + 1, 20)
+  key = substr(ts, 8, 4) mon[substr(ts, 4, 3)] substr(ts, 1, 2) substr(ts, 13, 2) substr(ts, 16, 2) substr(ts, 19, 2)
+  if (key < since) next
+  if (!match($0, /" [1-5][0-9][0-9] /)) next
+  st = substr($0, RSTART + 2, 3)
+  if (st == "401") s401++
+  if (st == "403") s403++
+  if (st ~ /^4/) { s4++; ip4[$1]++ }
+  if (st ~ /^5/) s5++
+}
+END {
+  printf "S\t%d\t%d\t%d\t%d\n", s401 + 0, s403 + 0, s4 + 0, s5 + 0
+  for (ip in ip4) printf "I\t%s\t%d\n", ip, ip4[ip]
+}
+'
+swag_collector() {
+  local files=() f summary ips
+  for f in "$SWAG_LOG_DIR/access.log" "$SWAG_LOG_DIR/access.log.1"; do
+    [ -r "$f" ] && files+=("$f")
+  done
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo "keine swag access.log lesbar ($SWAG_LOG_DIR)" >&2
+    return 1
+  fi
+  awk -v since="$SINCE_NGINX" "$SWAG_AWK" "${files[@]}" > "$WORK/swag.txt" 2>"$WORK/swag.err" || {
+    echo "awk swag: $(head -n 1 "$WORK/swag.err")" >&2
+    return 1
+  }
+  summary=$(grep '^S' "$WORK/swag.txt" | head -n 1)
+  ips=$(grep '^I' "$WORK/swag.txt" | sort -t $'\t' -k3,3nr | head -n "$SWAG_TOP_IPS")
+  jq -cn --arg s "$summary" --arg ips "$ips" '
+    ($s | split("\t")) as $a
+    | {
+        vhosts: [{vhost: "*", s401: ($a[1] | tonumber), s403: ($a[2] | tonumber),
+                  s4xx: ($a[3] | tonumber), s5xx: ($a[4] | tonumber)}],
+        top_4xx_ips: ($ips | split("\n") | map(select(length > 0) | split("\t")
+                     | [.[1], (.[2] | tonumber)]))
+      }'
+}
+
+# ── Collector: SSH (Accepted-Logins, Fehlversuche zählen) ──────────
+ssh_collector() {
+  local out
+  out=$(journalctl -u "$SSH_UNIT" --since "$DOCKER_SINCE" -o json --no-pager 2>"$WORK/ssh.err") || {
+    echo "journalctl $SSH_UNIT: $(head -n 1 "$WORK/ssh.err")" >&2
+    return 1
+  }
+  printf '%s' "$out" | jq -cs '
+    {
+      accepted: [ .[]
+        | select((.MESSAGE | type) == "string" and (.MESSAGE | startswith("Accepted ")))
+        | (.MESSAGE | capture("^Accepted (?<method>\\S+) for (?<user>\\S+) from (?<ip>\\S+) port "))
+          + {time: ((.__REALTIME_TIMESTAMP | tonumber) / 1000000 | floor | strftime("%Y-%m-%dT%H:%M:%SZ"))} ],
+      failed_count: ([ .[] | select((.MESSAGE | type) == "string" and (.MESSAGE | startswith("Failed "))) ] | length)
+    }'
+}
+
+# ── Collector: Listening-Ports (ss; Prozessname nur wenn ohne root sichtbar) ──
+ports_collector() {
+  local out
+  out=$(ss -tlnupH 2>"$WORK/ss.err") || {
+    echo "ss: $(head -n 1 "$WORK/ss.err")" >&2
+    return 1
+  }
+  printf '%s\n' "$out" | awk '
+    NF >= 5 {
+      proto = $1
+      la = $5
+      n = split(la, a, ":")
+      port = a[n]
+      addr = substr(la, 1, length(la) - length(port) - 1)
+      gsub(/[][]/, "", addr)
+      sub(/%.*/, "", addr)
+      proc = ""
+      if (match($0, /users:\(\("[^"]+"/)) proc = substr($0, RSTART + 9, RLENGTH - 10)
+      printf "%s\t%s\t%s\t%s\n", proto, addr, port, proc
+    }' | sort -u | jq -R -s '
+    split("\n") | map(select(length > 0) | split("\t")
+      | {proto: .[0], addr: .[1], port: (.[2] | tonumber),
+         process: (if .[3] == "" then null else .[3] end)})'
+}
+
+# ── Header ─────────────────────────────────────────────────────────
+HEADER="=== Log-Analyse $DATE (seit $DOCKER_SINCE) ==="
+echo -e "${YELLOW}$HEADER${NC}"
+: > "$OUTPUT_FILE"
+echo "$HEADER" >> "$OUTPUT_FILE"
+echo "" >> "$OUTPUT_FILE"
+
+# ── Container-Prüfung ──────────────────────────────────────────────
+if docker ps --format '{{.Names}}' > "$WORK/running" 2>"$WORK/docker_ps.err"; then
+  DOCKER_OK=1
+else
+  DOCKER_OK=0
+fi
+SKIPPED_ARR=()
+
 check_container() {
-  local CONTAINER=$1
-  local NOISE_FILTER=$2
-  local LABEL=$3
+  local CONTAINER=$1 NOISE_FILTER=$2 LABEL=$3
+  local ROWS="$WORK/containers/$CONTAINER.tsv" COUNT
 
-  if ! docker ps --format "{{.Names}}" | grep -q "^${CONTAINER}$"; then
-    SKIPPED="$SKIPPED $CONTAINER"
+  if [ "$DOCKER_OK" -eq 0 ] || ! grep -qxF "$CONTAINER" "$WORK/running"; then
+    SKIPPED_ARR+=("$CONTAINER")
     return
   fi
 
-  RESULT=$(docker logs \
-    --since "$DOCKER_SINCE" \
-    --timestamps \
-    "$CONTAINER" 2>&1 | \
-    grep -iE "error|fatal|critical|exception|failed|crash|panic|refused|denied|killed|oom" | \
-    grep -vE "$NOISE_FILTER" | \
-    sort | uniq -c | sort -nr | head -5)
+  docker logs --since "$DOCKER_SINCE" --timestamps "$CONTAINER" 2>&1 | \
+    grep -iE "$ERR_RE" | grep -vE "$NOISE_FILTER" | tr '\t' ' ' | \
+    sed "s/^/$CONTAINER\t$LABEL\t/" | \
+    awk -v smax="$SAMPLE_MAX" "$NORM_AWK" | \
+    sort -t $'\t' -k1,1nr | head -n "$PATTERN_MAX" > "$ROWS"
 
-  COUNT=$(echo "$RESULT" | grep -c '\S' 2>/dev/null || echo 0)
+  COUNT=$(head -n "$CONTAINER_SHOW" "$ROWS" | wc -l)
 
-  if [ -n "$RESULT" ] && [ "$COUNT" -gt "0" ]; then
+  if [ "$COUNT" -gt 0 ]; then
     echo -e "${RED}⚠️  [$LABEL] $CONTAINER ($COUNT Fehler-Typen):${NC}"
-    echo "$RESULT" | sed 's/^/    /'
+    show_rows "$ROWS" "$CONTAINER_SHOW" | sed 's/^/    /'
     # In Datei schreiben (ohne Farben)
-    echo "[$LABEL] $CONTAINER:" >> "$OUTPUT_FILE"
-    echo "$RESULT" >> "$OUTPUT_FILE"
-    echo "" >> "$OUTPUT_FILE"
+    {
+      echo "[$LABEL] $CONTAINER:"
+      show_rows "$ROWS" "$CONTAINER_SHOW"
+      echo ""
+    } >> "$OUTPUT_FILE"
     TOTAL_ERRORS=$((TOTAL_ERRORS + COUNT))
     SUMMARY="$SUMMARY\n⚠️  [$LABEL] $CONTAINER: $COUNT Fehler-Typen"
   else
@@ -110,13 +604,9 @@ check_container() {
   fi
 }
 
-# ── Header ─────────────────────────────────────────────────────────
-HEADER="=== Log-Analyse $DATE (seit $DOCKER_SINCE) ==="
-echo -e "${YELLOW}$HEADER${NC}"
-echo "$HEADER" >> "$OUTPUT_FILE"
-echo "" >> "$OUTPUT_FILE"
+TOTAL_ERRORS=0
+SUMMARY=""
 
-# ── Checks nach Gruppe ─────────────────────────────────────────────
 echo "── KRITISCH ──────────────────────────────────────────────────"
 echo "── KRITISCH ──────────────────────────────────────────────────" >> "$OUTPUT_FILE"
 for C in $CRITICAL; do check_container "$C" "$GLOBAL_NOISE" "KRITISCH"; done
@@ -151,32 +641,131 @@ echo "" >> "$OUTPUT_FILE"
 echo "── APPS ──────────────────────────────────────────────────────" >> "$OUTPUT_FILE"
 for C in $APPS; do check_container "$C" "$APPS_NOISE" "APPS"; done
 
+# Container-Daten für JSON
+if [ "$DOCKER_OK" -eq 1 ]; then
+  status_json containers ok
+else
+  status_json containers error "docker ps fehlgeschlagen: $(head -n 1 "$WORK/docker_ps.err" | head -c 200)"
+  echo "containers: docker ps fehlgeschlagen" >> "$WORK/collector_errors"
+fi
+NOT_RUNNING_JSON=$(printf '%s\n' "${SKIPPED_ARR[@]}" | jq -R -s 'split("\n") | map(select(length > 0))')
+CHECKED=$(( ${#ALL_ARR[@]} - ${#SKIPPED_ARR[@]} ))
+PATTERNS_JSON=$(cat "$WORK"/containers/*.tsv 2>/dev/null | jq -R -s '
+  split("\n") | map(select(length > 0) | split("\t")
+    | {container: .[1], group: .[2], count: (.[0] | tonumber), pattern: .[3], sample: .[4]})')
+jq -cn --argjson checked "$CHECKED" --argjson nr "$NOT_RUNNING_JSON" --argjson pat "$PATTERNS_JSON" \
+  '{checked: $checked, not_running: $nr, patterns: $pat}' > "$WORK/containers.data"
+
 # ── journalctl (System) ────────────────────────────────────────────
+# JSON-Felder: _SYSTEMD_UNIT, PRIORITY (0=emerg..3=err), MESSAGE
+# shellcheck disable=SC2016  # jq-Programm, bewusst single-quoted
+JOURNAL_JQ='
+  ["emerg", "alert", "crit", "err"] as $prio
+  | select((.MESSAGE | type) == "string")
+  | (.MESSAGE | gsub("[\\t\\r\\n]"; " ")) as $msg
+  | select($msg | test("kex_exchange|preauth|Connection reset by peer|invalid user") | not)
+  | ((._SYSTEMD_UNIT // .SYSLOG_IDENTIFIER // "?") | gsub("[\\t\\r\\n]"; " ")) as $unit
+  | [$unit, ($prio[(.PRIORITY // "3" | tonumber)] // "err"), ($unit + ": " + $msg)]
+  | join("\t")
+'
+JOURNAL_OK=1
+JOURNAL_ROWS="$WORK/journal.rows"
+if ! journalctl --since "$SINCE" -p err..emerg -o json --no-pager > "$WORK/journal.json" 2>"$WORK/journal.err"; then
+  JOURNAL_OK=0
+fi
+if [ "$JOURNAL_OK" -eq 1 ]; then
+  jq -r "$JOURNAL_JQ" "$WORK/journal.json" > "$WORK/journal.tsv" 2>>"$WORK/journal.err" || JOURNAL_OK=0
+fi
+if [ "$JOURNAL_OK" -eq 1 ]; then
+  awk -v smax="$SAMPLE_MAX" "$NORM_AWK" "$WORK/journal.tsv" | sort -t $'\t' -k1,1nr | \
+    head -n "$JOURNAL_PATTERN_MAX" > "$JOURNAL_ROWS"
+  jq -R -s '
+    split("\n") | map(select(length > 0) | split("\t")
+      | {unit: .[1], priority: .[2], count: (.[0] | tonumber), pattern: .[3], sample: .[4]})' \
+    < "$JOURNAL_ROWS" > "$WORK/journal.patterns"
+  jq -cn --slurpfile p "$WORK/journal.patterns" '{patterns: $p[0]}' > "$WORK/journal.data"
+  status_json journal ok
+else
+  echo '{"patterns": []}' > "$WORK/journal.data"
+  status_json journal error "journalctl nicht lesbar: $(head -n 1 "$WORK/journal.err" | head -c 200)"
+  echo "journal: journalctl nicht lesbar" >> "$WORK/collector_errors"
+fi
+
 echo ""
 echo "── SYSTEM (journalctl) ───────────────────────────────────────"
 echo "" >> "$OUTPUT_FILE"
 echo "── SYSTEM (journalctl) ───────────────────────────────────────" >> "$OUTPUT_FILE"
 
-JOURNAL_RESULT=$(journalctl --since "$SINCE" \
-  -p err..emerg \
-  -o short-precise \
-  --no-hostname | \
-  grep -vE "kex_exchange|preauth|Connection reset by peer|invalid user" | \
-  sort | uniq -c | sort -nr | head -10)
-
-JOURNAL_COUNT=$(echo "$JOURNAL_RESULT" | grep -c '\S' 2>/dev/null || echo 0)
-
-if [ -n "$JOURNAL_RESULT" ] && [ "$JOURNAL_COUNT" -gt "0" ]; then
-  echo -e "${RED}⚠️  [SYSTEM] journalctl ($JOURNAL_COUNT Fehler-Typen):${NC}"
-  echo "$JOURNAL_RESULT" | sed 's/^/    /'
-  echo "[SYSTEM] journalctl:" >> "$OUTPUT_FILE"
-  echo "$JOURNAL_RESULT" >> "$OUTPUT_FILE"
-  echo "" >> "$OUTPUT_FILE"
-  TOTAL_ERRORS=$((TOTAL_ERRORS + JOURNAL_COUNT))
-  SUMMARY="$SUMMARY\n⚠️  [SYSTEM] journalctl: $JOURNAL_COUNT Fehler-Typen"
+if [ "$JOURNAL_OK" -eq 0 ]; then
+  echo -e "${RED}⚠️  [SYSTEM] journalctl nicht lesbar${NC}"
+  echo "[SYSTEM] journalctl: nicht lesbar" >> "$OUTPUT_FILE"
 else
-  echo -e "${GREEN}✅  [SYSTEM] journalctl – sauber${NC}"
-  echo "[SYSTEM] journalctl: sauber" >> "$OUTPUT_FILE"
+  JOURNAL_COUNT=$(head -n "$JOURNAL_SHOW" "$JOURNAL_ROWS" | wc -l)
+  if [ "$JOURNAL_COUNT" -gt 0 ]; then
+    echo -e "${RED}⚠️  [SYSTEM] journalctl ($JOURNAL_COUNT Fehler-Typen):${NC}"
+    show_rows "$JOURNAL_ROWS" "$JOURNAL_SHOW" | sed 's/^/    /'
+    {
+      echo "[SYSTEM] journalctl:"
+      show_rows "$JOURNAL_ROWS" "$JOURNAL_SHOW"
+      echo ""
+    } >> "$OUTPUT_FILE"
+    TOTAL_ERRORS=$((TOTAL_ERRORS + JOURNAL_COUNT))
+    SUMMARY="$SUMMARY\n⚠️  [SYSTEM] journalctl: $JOURNAL_COUNT Fehler-Typen"
+  else
+    echo -e "${GREEN}✅  [SYSTEM] journalctl – sauber${NC}"
+    echo "[SYSTEM] journalctl: sauber" >> "$OUTPUT_FILE"
+  fi
+fi
+
+# ── Collectors (fehlertolerant, nur JSON) ──────────────────────────
+run_collector container_health '[]' container_health_collector
+run_collector paperless '[]' paperless_collector
+run_collector duplicati '[]' duplicati_collector
+run_collector btrfs '[]' btrfs_collector
+run_collector syncthing '[]' syncthing_collector
+run_collector crowdsec '{"alerts":0,"top_scenarios":[],"top_ips":[]}' crowdsec_collector
+run_collector authelia '{"failed":[]}' authelia_collector
+run_collector swag '{"vhosts":[],"top_4xx_ips":[]}' swag_collector
+run_collector ssh '{"accepted":[],"failed_count":0}' ssh_collector
+run_collector ports '[]' ports_collector
+
+# ── JSON zusammenbauen (atomar, chmod 600) ─────────────────────────
+STATUSES=$(for n in $COLLECTORS; do
+  jq -c --arg n "$n" '{key: $n, value: .}' "$WORK/$n.status"
+done | jq -s 'from_entries')
+
+jq -n \
+  --arg host "$HOST" --arg generated "$NOW_ISO" --arg since "$DOCKER_SINCE" \
+  --argjson collectors "$STATUSES" \
+  --argjson containers "$(cat "$WORK/containers.data")" \
+  --argjson health "$(cat "$WORK/container_health.data")" \
+  --argjson journal "$(cat "$WORK/journal.data")" \
+  --argjson paperless "$(cat "$WORK/paperless.data")" \
+  --argjson duplicati "$(cat "$WORK/duplicati.data")" \
+  --argjson btrfs "$(cat "$WORK/btrfs.data")" \
+  --argjson syncthing "$(cat "$WORK/syncthing.data")" \
+  --argjson crowdsec "$(cat "$WORK/crowdsec.data")" \
+  --argjson authelia "$(cat "$WORK/authelia.data")" \
+  --argjson swag "$(cat "$WORK/swag.data")" \
+  --argjson ssh "$(cat "$WORK/ssh.data")" \
+  --argjson ports "$(cat "$WORK/ports.data")" \
+  '{
+    schema: 1,
+    host: $host,
+    generated_at: $generated,
+    since: $since,
+    collectors: $collectors,
+    containers: ($containers + {health: $health}),
+    journal: $journal,
+    backups: ($paperless + $duplicati + $btrfs + $syncthing),
+    security: {crowdsec: $crowdsec, authelia: $authelia, swag: $swag, ssh: $ssh, ports: $ports}
+  }' > "$WORK/out.json" || { echo "JSON-Erzeugung fehlgeschlagen" >&2; exit 1; }
+
+TMP_JSON="$OUTPUT_DIR/.${DATE}.json.tmp.$$"
+if ! install -m 600 "$WORK/out.json" "$TMP_JSON" || ! mv -f "$TMP_JSON" "$JSON_FILE"; then
+  rm -f "$TMP_JSON"
+  echo "JSON-Schreiben fehlgeschlagen: $JSON_FILE" >&2
+  exit 1
 fi
 
 # ── Zusammenfassung ────────────────────────────────────────────────
@@ -188,9 +777,9 @@ echo -e "${YELLOW}=== ZUSAMMENFASSUNG $DATE ===${NC}"
   echo ""
   echo "══════════════════════════════════════════════════════════════"
   echo "=== ZUSAMMENFASSUNG $DATE ==="
-  echo "Container geprüft: $(echo $ALL_CONTAINERS | wc -w)"
-  if [ -n "$SKIPPED" ]; then
-    echo "Nicht aktiv: $SKIPPED"
+  echo "Container geprüft: ${#ALL_ARR[@]}"
+  if [ "${#SKIPPED_ARR[@]}" -gt 0 ]; then
+    echo "Nicht aktiv: ${SKIPPED_ARR[*]}"
   fi
   echo "Fehler-Typen gesamt: $TOTAL_ERRORS"
   if [ -n "$SUMMARY" ]; then
@@ -198,8 +787,13 @@ echo -e "${YELLOW}=== ZUSAMMENFASSUNG $DATE ===${NC}"
   else
     echo "✅ Alles sauber!"
   fi
+  if [ -s "$WORK/collector_errors" ]; then
+    echo "Collector-Fehler:"
+    sed 's/^/  - /' "$WORK/collector_errors"
+  fi
   echo "══════════════════════════════════════════════════════════════"
 } | tee -a "$OUTPUT_FILE"
 
 echo ""
 echo "Gespeichert: $OUTPUT_FILE ($(wc -l < "$OUTPUT_FILE") Zeilen)"
+echo "Gespeichert: $JSON_FILE"

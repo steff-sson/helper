@@ -1,0 +1,53 @@
+# Datenvertrag log-daily.sh → log_triage.py (schema 1)
+
+Datei: `~/logwatch/YYYY-MM-DD.json` (Datum = Lauftag), geschrieben von `~/github/helper/skripte/logwatch/log-daily.sh`
+zusätzlich zur bestehenden `YYYY-MM-DD.txt`. Atomar schreiben (tmp + mv), chmod 600. Erzeugung mit `jq`.
+Exit-Code von log-daily.sh != 0 nur bei Skriptfehler, nicht bei Befunden. JSON wird auch geschrieben, wenn Collectors scheitern.
+
+```json
+{
+  "schema": 1,
+  "host": "friedl",
+  "generated_at": "2026-12-14T07:15:03+01:00",
+  "since": "2026-12-13T07:15:00+01:00",
+  "collectors": { "<name>": {"status": "ok|error|skipped", "error": null} },
+
+  "containers": {
+    "checked": 52,
+    "not_running": ["…"],
+    "patterns": [{"container": "…", "group": "KRITISCH|MEDIA|PAPERLESS|AI|INFRA|APPS", "count": 3, "pattern": "<normalisiert>", "sample": "<Originalzeile, max 300 Zeichen>"}],
+    "health":   [{"container": "…", "restarts": 0, "health": "healthy|unhealthy|starting|none", "oom_killed": false, "exit_code": 0}]
+  },
+
+  "journal": { "patterns": [{"unit": "…", "priority": "err|crit|alert|emerg", "count": 1, "pattern": "…", "sample": "…"}] },
+
+  "backups": [{
+    "source": "duplicati:<job> | paperless-export | paperless-db | btrfs-scrub | btrfs-balance | syncthing-folder:<id> | syncthing-device:<name>",
+    "status": "ok|failed|stale|unknown",
+    "last_run": "ISO|null", "last_success": "ISO|null", "age_h": 12.3, "threshold_h": 26, "detail": "…"
+  }],
+
+  "security": {
+    "crowdsec": {"alerts": 12, "top_scenarios": [["crowdsecurity/http-crawl-non_statics", 5]], "top_ips": [["1.2.3.4", 3]]},
+    "authelia": {"failed": [{"user": "…", "ip": "…", "count": 2}]},
+    "swag":     {"vhosts": [{"vhost": "…", "s401": 0, "s403": 0, "s4xx": 0, "s5xx": 0}], "top_4xx_ips": [["1.2.3.4", 40]]},
+    "ssh":      {"accepted": [{"user": "…", "ip": "…", "method": "publickey", "time": "ISO"}], "failed_count": 17},
+    "ports":    [{"proto": "tcp|udp", "addr": "0.0.0.0", "port": 22, "process": "sshd"}]
+  }
+}
+```
+
+## Regeln
+- Collector-Namen (feste Schlüssel): `containers`, `container_health`, `journal`, `paperless`, `duplicati`, `btrfs`, `syncthing`, `crowdsec`, `authelia`, `swag`, `ssh`, `ports`.
+- Fehlt ein Collector-Ergebnis wegen Fehler: Abschnitt leer/Default + `collectors.<name>.status = "error"` mit Kurzgrund.
+- `pattern` = Zeile normalisiert: Docker-/ISO-Timestamps, IPv4/IPv6, Hex-IDs (>=8), UUIDs, Zahlen → Platzhalter (`<ts>`, `<ip>`, `<hex>`, `<uuid>`, `<n>`). Zählen (uniq) auf `pattern`, nicht auf Rohzeile. `sample` = eine Originalzeile.
+- Grenzen: `sample` max 300 Zeichen; max 50 `patterns` pro Container (nach count absteigend); journal max 100 patterns.
+- Bestehende Noise-Filter/Gruppen/Fehler-Regex aus log-daily.sh gelten weiter für Container-Logs und journal.
+- helper bewertet Backups deterministisch (status), sonst keine Bewertung, kein Vortagsvergleich, kein LLM.
+- Schwellwerte (Konstanten oben im Skript): paperless 26 h, btrfs 35 d (840 h), syncthing-device 72 h, duplicati = Job-Intervall × 1.5 (aus Duplicati-DB-Schedule; Fallback 36 h).
+- Keine Secrets im JSON (Syncthing-API-Key nur im Speicher).
+
+## Konsument (automation-core, scripts/log_triage.py)
+- Liest JSON des Lauftags; fehlt sie / schema != 1 → Fehler-Push.
+- Delta zum Vortag (patterns, ports, ssh accepted IPs), LLM-Triage, Telegram.
+- Harte Regeln unabhängig vom LLM: backups.status != ok → melden; collectors.status == error → melden.

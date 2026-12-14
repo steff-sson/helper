@@ -118,6 +118,13 @@ systemctl --user enable --now mp3-normalize.timer
 
 Beide Skripte sind per Systemd-Timer automatisierbar.
 
+**JSON-Ausgabe (`log-daily.sh`):** Zusätzlich zur `.txt` schreibt `log-daily.sh` die Lauf-Daten als `YYYY-MM-DD.json` nach `~/logwatch/` (chmod 600, atomar). Der Datenvertrag (Schema 1, Collector-Namen, Felder, Schwellwerte) steht in [`skripte/logwatch/SCHEMA.md`](skripte/logwatch/SCHEMA.md). Inhalt: Container-Muster und Health (RestartCount, Health-Status, OOM, ExitCode), journal-Muster, Backup-Status (Paperless, Duplicati, btrfs, Syncthing), Security (CrowdSec, Authelia, SWAG, SSH, Listening-Ports). Jeder Collector ist fehlertolerant: Scheitert er, steht `collectors.<name>.status = "error"` mit Grund im JSON, der Exit-Code bleibt 0.
+
+- Muster werden vor dem Zählen normalisiert (Timestamps, IPs, Hex-IDs, UUIDs, Zahlen → Platzhalter); `count` bezieht sich auf das Muster, `sample` ist eine Originalzeile.
+- Duplicati-Job-DB wird per `docker cp` in ein temporäres Verzeichnis unter `~/tmp/` kopiert, read-only gelesen und sofort wieder gelöscht. Der Syncthing-API-Key wird nur innerhalb des Containers gelesen und nicht ausgegeben.
+- Konstanten (Schwellwerte, Container-Namen, Pfade) stehen oben im Skript. `LOGWATCH_OUTPUT_DIR` überschreibt das Ausgabeverzeichnis (z. B. für Tests).
+- Voraussetzungen: `jq`, `sqlite3`, `gawk`, Docker (User in Gruppe `docker`), `journalctl`, `ss`.
+
 #### Installation
 
 **Klone das Repository**
