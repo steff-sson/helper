@@ -1,0 +1,7 @@
+[Unit]
+Description=db-dump Service (Datenbank-Container sichern)
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/home/stef/github/helper/skripte/db-dump/db-dump.sh

@@ -157,3 +157,26 @@ sudo systemctl enable --now logwatch-weekly.timer
 ```
 
 Zeitplan: `logwatch-daily` täglich 09:00, `logwatch-weekly` montags 09:30.
+### db-dump
+
+`db-dump.sh` sichert täglich alle laufenden Datenbank-Container. Die Container werden **automatisch am Image-Namen erkannt** (`mariadb`/`mysql`, `postgres`/`postgis`, `mongo`) – neue Datenbank-Container werden ohne Anpassung mitgesichert. Dumps: `mariadb-dump --all-databases --single-transaction`, `pg_dumpall` bzw. `mongodump --archive`, gzip-komprimiert nach `~/db-backups/<container>/<container>-YYYY-MM-DD.*.gz` (Rechte 600).
+
+- **Zugangsdaten** werden ausschließlich im Container gelesen (Env, `*_FILE`, `FILE__*`, Socket-Auth, `/run/secrets/*root*`) und verlassen ihn nicht.
+- **Prüfung:** Exit-Code, `gzip -t` und Abschlussmarke; unvollständige Dumps werden verworfen.
+- **Fehler** bei einem Container werden als `err` ins Journal geloggt (logwatch findet sie), die übrigen Container laufen trotzdem durch. Exit-Code ≠ 0, sobald ein Dump fehlschlägt.
+- **Aufbewahrung:** 14 Tage (`RETENTION_DAYS`), aufgeräumt wird nur nach erfolgreichem Dump.
+
+#### Installation
+
+`git clone https://github.com/steff-sson/helper.git && cd helper`
+
+**Kopiere den Systemd-Service und -Timer (user-level)** (Pfad in `db-dump.service` ggf. anpassen; User braucht Docker-Rechte)
+
+```
+cp skripte/db-dump/db-dump.service ~/.config/systemd/user/
+cp skripte/db-dump/db-dump.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now db-dump.timer
+```
+
+Zeitplan: täglich 02:30 (vor btrbk), `Persistent=true`.
