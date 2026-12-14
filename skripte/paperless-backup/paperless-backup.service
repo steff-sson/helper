@@ -1,0 +1,8 @@
+[Unit]
+Description=paperless backup
+Documentation=https://docs.paperless-ngx.com/administration/
+
+[Service]
+WorkingDirectory=/home/stef/docker
+Type=oneshot
+ExecStart=/usr/bin/docker compose exec paperless document_exporter --delete ../export/archive

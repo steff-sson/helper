@@ -24,6 +24,12 @@ PAPERLESS_UNITS="paperless-backup.service paperless-backup-db.service"
 PAPERLESS_MAX_AGE_H=26
 BTRFS_UNITS="btrfs-scrub btrfs-balance"
 BTRFS_MAX_AGE_H=840
+BTRBK_UNITS="root daten video"
+BTRBK_MAX_AGE_H=26
+BTRBK_VIDEO_MAX_AGE_H=192
+DB_DUMP_UNIT="db-dump.service"
+DB_DUMP_DIR="$HOME/db-backups"
+DB_DUMP_MAX_AGE_H=26
 SYNCTHING_DEVICE_MAX_AGE_H=72
 DUPLICATI_CONTAINER=duplicati
 DUPLICATI_DB=/config/Duplicati-server.sqlite
@@ -34,7 +40,7 @@ CROWDSEC_CONTAINER=crowdsec
 AUTHELIA_CONTAINER=authelia
 SWAG_LOG_DIR="$HOME/docker/admin/swag/log/nginx"
 SSH_UNIT=sshd.service
-COLLECTORS="containers container_health journal paperless duplicati btrfs syncthing crowdsec authelia swag ssh ports"
+COLLECTORS="containers container_health journal paperless db-dump btrbk duplicati btrfs syncthing crowdsec authelia swag ssh ports"
 PATTERN_MAX=50            # JSON: Muster je Container
 JOURNAL_PATTERN_MAX=100   # JSON: Muster journal
 CONTAINER_SHOW=5          # Terminal/.txt: Top-N je Container
@@ -174,6 +180,13 @@ sd_get() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
 # sd_epoch "Mon 2026-12-14 06:30:28 CET" -> epoch (leer bei leer/unparsbar)
 sd_epoch() { [ -n "$1" ] && date -d "$1" +%s 2>/dev/null; }
 
+# scope_args UNIT -> setzt SCOPE_ARGS=(--user), wenn UNIT als User-Unit geladen ist, sonst leer (System)
+scope_args() {
+  SCOPE_ARGS=()
+  [ "$(systemctl --user show "$1" -p LoadState --value 2>/dev/null)" = loaded ] && SCOPE_ARGS=(--user)
+  return 0
+}
+
 # age_h_of EPOCH -> Alter in Stunden (1 Nachkommastelle)
 age_h_of() { awk -v n="$NOW_EPOCH" -v e="$1" 'BEGIN { x = (n - e) / 3600; if (x < 0) x = 0; printf "%.1f", x }'; }
 
@@ -240,7 +253,7 @@ container_health_collector() {
     })'
 }
 
-# ── Collector: Paperless-Backups (systemd, nur lesen) ──────────────
+# ── Collector: Paperless-Backups (systemd, User- oder System-Unit, nur lesen) ──
 paperless_collector() {
   local entries=() unit source props result exitst ts epoch iso age status last_ok
   for unit in $PAPERLESS_UNITS; do
@@ -248,7 +261,8 @@ paperless_collector() {
       paperless-backup.service) source=paperless-export ;;
       *) source=paperless-db ;;
     esac
-    props=$(systemctl show "$unit" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
+    scope_args "$unit"   # Übergangsphase: User-Unit bevorzugt, sonst System
+    props=$(systemctl "${SCOPE_ARGS[@]}" show "$unit" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
     result=$(sd_get "$props" Result)
     exitst=$(sd_get "$props" ExecMainStatus)
     ts=$(sd_get "$props" ExecMainExitTimestamp)
@@ -262,6 +276,91 @@ paperless_collector() {
     last_ok=""
     [ "$result" = success ] && last_ok=$iso
     entries+=("$(backup_entry "$source" "$status" "$iso" "$last_ok" "$age" "$PAPERLESS_MAX_AGE_H" "$unit: Result=$result, ExitStatus=$exitst")")
+  done
+  json_array "${entries[@]}"
+}
+
+# ── Collector: db-dump (User-Unit + jüngste Dump-Datei) ────────────
+db_dump_collector() {
+  local props result exitst ts epoch iso age status last_ok detail
+  local newest mtime size file dage
+  props=$(systemctl --user show "$DB_DUMP_UNIT" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
+  result=$(sd_get "$props" Result)
+  exitst=$(sd_get "$props" ExecMainStatus)
+  ts=$(sd_get "$props" ExecMainExitTimestamp)
+  epoch=$(sd_epoch "$ts")
+  iso=""; age=""
+  if [ -n "$epoch" ]; then
+    iso=$(date -d "@$epoch" --iso-8601=seconds)
+    age=$(age_h_of "$epoch")
+  fi
+  status=$(svc_status "$result" "$age" "$DB_DUMP_MAX_AGE_H")
+  detail="$DB_DUMP_UNIT: Result=$result, ExitStatus=$exitst"
+
+  # jüngste Dump-Datei (<container>/<container>-DATUM.*.gz): Mtime, Größe
+  newest=$(find "$DB_DUMP_DIR" -mindepth 2 -maxdepth 2 -type f -name '*.gz' \
+    -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -t $'\t' -k1,1nr | head -n 1)
+  if [ -z "$newest" ]; then
+    status=failed
+    detail="$detail; keine Dump-Datei in $DB_DUMP_DIR"
+  else
+    IFS=$'\t' read -r mtime size file <<< "$newest"
+    dage=$(age_h_of "${mtime%.*}")
+    detail="$detail; jüngster Dump $(basename "$file") (${size} Byte, ${dage} h alt)"
+    if [ "$size" -le 0 ]; then
+      status=failed
+      detail="$detail, leer"
+    elif [ "$status" = ok ] && [ "$(age_status "$dage" "$DB_DUMP_MAX_AGE_H")" = stale ]; then
+      status=stale
+    fi
+  fi
+
+  last_ok=""
+  [ "$result" = success ] && [ "$status" != failed ] && last_ok=$iso
+  json_array "$(backup_entry "db-dump" "$status" "$iso" "$last_ok" "$age" "$DB_DUMP_MAX_AGE_H" "$detail")"
+}
+
+# ── Collector: btrbk (System-Units; ERROR/aborted im Journal des letzten Laufs) ──
+btrbk_collector() {
+  local entries=() name unit thr props result exitst end_ts start_ep epoch iso age
+  local status last_ok detail jout errs
+  for name in $BTRBK_UNITS; do
+    unit="btrbk-$name.service"
+    thr=$BTRBK_MAX_AGE_H
+    [ "$name" = video ] && thr=$BTRBK_VIDEO_MAX_AGE_H
+    props=$(systemctl show "$unit" -p Result,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp) || return 1
+    result=$(sd_get "$props" Result)
+    exitst=$(sd_get "$props" ExecMainStatus)
+    start_ep=$(sd_epoch "$(sd_get "$props" ExecMainStartTimestamp)")
+    end_ts=$(sd_get "$props" ExecMainExitTimestamp)
+    epoch=$(sd_epoch "$end_ts")
+    iso=""; age=""
+    if [ -n "$epoch" ]; then
+      iso=$(date -d "@$epoch" --iso-8601=seconds)
+      age=$(age_h_of "$epoch")
+    fi
+    status=$(svc_status "$result" "$age" "$thr")
+    detail="$unit: Result=$result, ExitStatus=$exitst"
+
+    if [ -n "$epoch" ]; then
+      if jout=$(journalctl -u "$unit" --since "@$(( ${start_ep:-$epoch} - 60 ))" \
+                  --until "@$(( epoch + 60 ))" -o cat --no-pager 2>"$WORK/btrbk.err"); then
+        errs=$(grep -E 'ERROR|[Aa]borted' <<< "$jout" | head -n 3 | tr '\n' ' ')
+        if [ -n "$errs" ]; then
+          status=failed
+          detail="$detail; ${errs:0:200}"
+        else
+          detail="$detail; keine ERROR/aborted-Zeilen im letzten Lauf"
+        fi
+      else
+        [ "$status" = ok ] && status=unknown
+        detail="$detail; Journal nicht lesbar"
+      fi
+    fi
+
+    last_ok=""
+    [ "$result" = success ] && [ "$status" != failed ] && last_ok=$iso
+    entries+=("$(backup_entry "btrbk:$name" "$status" "$iso" "$last_ok" "$age" "$thr" "$detail")")
   done
   json_array "${entries[@]}"
 }
@@ -720,6 +819,8 @@ fi
 # ── Collectors (fehlertolerant, nur JSON) ──────────────────────────
 run_collector container_health '[]' container_health_collector
 run_collector paperless '[]' paperless_collector
+run_collector db-dump '[]' db_dump_collector
+run_collector btrbk '[]' btrbk_collector
 run_collector duplicati '[]' duplicati_collector
 run_collector btrfs '[]' btrfs_collector
 run_collector syncthing '[]' syncthing_collector
@@ -741,6 +842,8 @@ jq -n \
   --argjson health "$(cat "$WORK/container_health.data")" \
   --argjson journal "$(cat "$WORK/journal.data")" \
   --argjson paperless "$(cat "$WORK/paperless.data")" \
+  --argjson dbdump "$(cat "$WORK/db-dump.data")" \
+  --argjson btrbk "$(cat "$WORK/btrbk.data")" \
   --argjson duplicati "$(cat "$WORK/duplicati.data")" \
   --argjson btrfs "$(cat "$WORK/btrfs.data")" \
   --argjson syncthing "$(cat "$WORK/syncthing.data")" \
@@ -757,7 +860,7 @@ jq -n \
     collectors: $collectors,
     containers: ($containers + {health: $health}),
     journal: $journal,
-    backups: ($paperless + $duplicati + $btrfs + $syncthing),
+    backups: ($paperless + $dbdump + $btrbk + $duplicati + $btrfs + $syncthing),
     security: {crowdsec: $crowdsec, authelia: $authelia, swag: $swag, ssh: $ssh, ports: $ports}
   }' > "$WORK/out.json" || { echo "JSON-Erzeugung fehlgeschlagen" >&2; exit 1; }
 

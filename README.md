@@ -118,7 +118,7 @@ systemctl --user enable --now mp3-normalize.timer
 
 Beide Skripte sind per Systemd-Timer automatisierbar.
 
-**JSON-Ausgabe (`log-daily.sh`):** Zusätzlich zur `.txt` schreibt `log-daily.sh` die Lauf-Daten als `YYYY-MM-DD.json` nach `~/logwatch/` (chmod 600, atomar). Der Datenvertrag (Schema 1, Collector-Namen, Felder, Schwellwerte) steht in [`skripte/logwatch/SCHEMA.md`](skripte/logwatch/SCHEMA.md). Inhalt: Container-Muster und Health (RestartCount, Health-Status, OOM, ExitCode), journal-Muster, Backup-Status (Paperless, Duplicati, btrfs, Syncthing), Security (CrowdSec, Authelia, SWAG, SSH, Listening-Ports). Jeder Collector ist fehlertolerant: Scheitert er, steht `collectors.<name>.status = "error"` mit Grund im JSON, der Exit-Code bleibt 0.
+**JSON-Ausgabe (`log-daily.sh`):** Zusätzlich zur `.txt` schreibt `log-daily.sh` die Lauf-Daten als `YYYY-MM-DD.json` nach `~/logwatch/` (chmod 600, atomar). Der Datenvertrag (Schema 1, Collector-Namen, Felder, Schwellwerte) steht in [`skripte/logwatch/SCHEMA.md`](skripte/logwatch/SCHEMA.md). Inhalt: Container-Muster und Health (RestartCount, Health-Status, OOM, ExitCode), journal-Muster, Backup-Status (Paperless, db-dump, btrbk, Duplicati, btrfs, Syncthing), Security (CrowdSec, Authelia, SWAG, SSH, Listening-Ports). Jeder Collector ist fehlertolerant: Scheitert er, steht `collectors.<name>.status = "error"` mit Grund im JSON, der Exit-Code bleibt 0.
 
 - Muster werden vor dem Zählen normalisiert (Timestamps, IPs, Hex-IDs, UUIDs, Zahlen → Platzhalter); `count` bezieht sich auf das Muster, `sample` ist eine Originalzeile.
 - Duplicati-Job-DB wird per `docker cp` in ein temporäres Verzeichnis unter `~/tmp/` kopiert, read-only gelesen und sofort wieder gelöscht. Der Syncthing-API-Key wird nur innerhalb des Containers gelesen und nicht ausgegeben.
@@ -141,29 +141,23 @@ Beide Skripte sind per Systemd-Timer automatisierbar.
 
 `nano skripte/logwatch/log-weekly.sh`
 
-**Mache notwendige Änderungen an den Systemd-Units**
-(Pfad zu den Skripten)
+**Voraussetzung:** Linger für den User (einmalig, Units laufen auch ohne Login): `loginctl enable-linger stef`
+
+**Kopiere den Systemd-Service und -Timer (user-level)**
 
 ```
-nano skripte/logwatch/logwatch-daily.service
-nano skripte/logwatch/logwatch-weekly.service
+cp skripte/logwatch/logwatch-weekly.service ~/.config/systemd/user/
+cp skripte/logwatch/logwatch-weekly.timer ~/.config/systemd/user/
 ```
 
-**Kopiere die Systemd-Services und -Timer**
+**Aktiviere den Timer**
 
 ```
-sudo cp skripte/logwatch/logwatch-*.service /etc/systemd/system/
-sudo cp skripte/logwatch/logwatch-*.timer /etc/systemd/system/
+systemctl --user daemon-reload
+systemctl --user enable --now logwatch-weekly.timer
 ```
 
-**Installiere die Systemd-Timer**
-
-```
-sudo systemctl enable --now logwatch-daily.timer
-sudo systemctl enable --now logwatch-weekly.timer
-```
-
-Zeitplan: `logwatch-daily` täglich 09:00, `logwatch-weekly` montags 09:30.
+Zeitplan: `logwatch-weekly` montags 09:30. Der tägliche Lauf von `log-daily.sh` ist kein eigener Timer mehr: Er wird als `ExecStartPre` von `auto-ai-log-triage.service` (automation-core, täglich 07:15) aufgerufen.
 ### db-dump
 
 `db-dump.sh` sichert täglich alle laufenden Datenbank-Container. Die Container werden **automatisch am Image-Namen erkannt** (`mariadb`/`mysql`, `postgres`/`postgis`, `mongo`) – neue Datenbank-Container werden ohne Anpassung mitgesichert. Dumps: `mariadb-dump --all-databases --single-transaction`, `pg_dumpall` bzw. `mongodump --archive`, gzip-komprimiert nach `~/db-backups/<container>/<container>-YYYY-MM-DD.*.gz` (Rechte 600).
@@ -186,4 +180,30 @@ systemctl --user daemon-reload
 systemctl --user enable --now db-dump.timer
 ```
 
-Zeitplan: täglich 02:30 (vor btrbk), `Persistent=true`.
+Zeitplan: täglich 02:30 (vor btrbk), `Persistent=true`. Voraussetzung: Linger (siehe log-daily).
+
+### paperless-backup
+Täglicher Export der Paperless-Dokumente (`document_exporter --delete`, 06:30) und der Paperless-DB-Daten (`--data-only`, 06:40) über `docker compose` im Verzeichnis `~/docker`. Als User-Units (kein `User=`/`Group=`, kein `Requires=docker.service`), User braucht Docker-Rechte.
+
+#### Installation
+
+```
+cp skripte/paperless-backup/paperless-backup*.service skripte/paperless-backup/paperless-backup*.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now paperless-backup.timer paperless-backup-db.timer
+```
+
+Zeitplan: `paperless-backup` täglich 06:30, `paperless-backup-db` täglich 06:40, `Persistent=true`. Voraussetzung: Linger (siehe log-daily).
+
+### duplicati
+`restart-duplicati` startet den Duplicati-Container wöchentlich neu (Dienstag 09:00).
+
+#### Installation
+
+```
+cp skripte/duplicati/restart-duplicati.service skripte/duplicati/restart-duplicati.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now restart-duplicati.timer
+```
+
+Zeitplan: Dienstag 09:00, `Persistent=true`. Voraussetzung: Linger (siehe log-daily).

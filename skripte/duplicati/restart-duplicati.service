@@ -1,0 +1,6 @@
+[Unit]
+Description=Restart Duplicati Docker container
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker restart duplicati
