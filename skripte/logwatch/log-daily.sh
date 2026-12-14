@@ -11,14 +11,16 @@ DOCKER_SINCE=$(date -d "yesterday" --iso-8601=seconds)
 SINCE="yesterday"
 
 # ── Container-Gruppen ──────────────────────────────────────────────
-CRITICAL="homeassistant vaultwarden authelia nextcloud wireguard crowdsec mariadb swag"
-MEDIA="jellyfin sonarr radarr bazarr prowlarr nzbget recyclarr mediathekarr"
-PAPERLESS="paperless paperless-db paperless-broker docker-tika-1 docker-gotenberg-1"
-AI_VOICE="whisper openwakeword piper musicassistant"
-INFRA="mosquitto zigbee2mqtt duplicati diun dockhand"
+CRITICAL="homeassistant vaultwarden authelia nextcloud nextcloud-redis wireguard crowdsec mariadb swag"
+MEDIA="jellyfin sonarr radarr bazarr prowlarr nzbget recyclarr mediathekarr \
+       qbittorrent gluetun gluetun-webui livestream-recorder tonuino-importer"
+PAPERLESS="paperless paperless-db paperless-broker paperless-ai docker-tika-1 docker-gotenberg-1"
+AI_VOICE="whisper wyoming-openai musicassistant"
+INFRA="mosquitto zigbee2mqtt duplicati dockhand syncthing prometheus grafana"
 APPS="mealie karakeep-web karakeep-chrome karakeep-meilisearch \
-      calibre-web heimdall nodered raneto yourls yourls_db \
-      bentopdf languagetool esphome torproxy"
+      calibre-web-automated heimdall yourls yourls_db \
+      bentopdf languagetool esphome perlite perlite-fpm \
+      mcp-vault nextcloud-mcp open-design"
 
 ALL_CONTAINERS="$CRITICAL $MEDIA $PAPERLESS $AI_VOICE $INFRA $APPS"
 
