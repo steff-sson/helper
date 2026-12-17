@@ -45,7 +45,7 @@ PATTERN_MAX=50            # JSON: Muster je Container
 JOURNAL_PATTERN_MAX=100   # JSON: Muster journal
 CONTAINER_SHOW=5          # Terminal/.txt: Top-N je Container
 JOURNAL_SHOW=10           # Terminal/.txt: Top-N journal
-SAMPLE_MAX=300            # max Zeichen je sample
+SAMPLE_MAX=300            # max Zeichen je sample und pattern
 CROWDSEC_TOP=5
 SWAG_TOP_IPS=10
 AUTHELIA_MAX=50
@@ -138,7 +138,7 @@ BEGIN { FS = "\t" }
   p1 = $1
   p2 = $2
   msg = substr($0, length(p1) + length(p2) + 3)
-  key = p1 "\t" p2 "\t" norm(msg)
+  key = p1 "\t" p2 "\t" substr(norm(msg), 1, smax)   # gekürzt vor uniq: lange Muster mit gleichem Präfix zählen zusammen
   cnt[key]++
   if (!(key in smp)) smp[key] = substr(msg, 1, smax)
 }
