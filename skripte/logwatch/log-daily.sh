@@ -838,30 +838,30 @@ done | jq -s 'from_entries')
 jq -n \
   --arg host "$HOST" --arg generated "$NOW_ISO" --arg since "$DOCKER_SINCE" \
   --argjson collectors "$STATUSES" \
-  --argjson containers "$(cat "$WORK/containers.data")" \
-  --argjson health "$(cat "$WORK/container_health.data")" \
-  --argjson journal "$(cat "$WORK/journal.data")" \
-  --argjson paperless "$(cat "$WORK/paperless.data")" \
-  --argjson dbdump "$(cat "$WORK/db-dump.data")" \
-  --argjson btrbk "$(cat "$WORK/btrbk.data")" \
-  --argjson duplicati "$(cat "$WORK/duplicati.data")" \
-  --argjson btrfs "$(cat "$WORK/btrfs.data")" \
-  --argjson syncthing "$(cat "$WORK/syncthing.data")" \
-  --argjson crowdsec "$(cat "$WORK/crowdsec.data")" \
-  --argjson authelia "$(cat "$WORK/authelia.data")" \
-  --argjson swag "$(cat "$WORK/swag.data")" \
-  --argjson ssh "$(cat "$WORK/ssh.data")" \
-  --argjson ports "$(cat "$WORK/ports.data")" \
+  --slurpfile containers "$WORK/containers.data" \
+  --slurpfile health "$WORK/container_health.data" \
+  --slurpfile journal "$WORK/journal.data" \
+  --slurpfile paperless "$WORK/paperless.data" \
+  --slurpfile dbdump "$WORK/db-dump.data" \
+  --slurpfile btrbk "$WORK/btrbk.data" \
+  --slurpfile duplicati "$WORK/duplicati.data" \
+  --slurpfile btrfs "$WORK/btrfs.data" \
+  --slurpfile syncthing "$WORK/syncthing.data" \
+  --slurpfile crowdsec "$WORK/crowdsec.data" \
+  --slurpfile authelia "$WORK/authelia.data" \
+  --slurpfile swag "$WORK/swag.data" \
+  --slurpfile ssh "$WORK/ssh.data" \
+  --slurpfile ports "$WORK/ports.data" \
   '{
     schema: 1,
     host: $host,
     generated_at: $generated,
     since: $since,
     collectors: $collectors,
-    containers: ($containers + {health: $health}),
-    journal: $journal,
-    backups: ($paperless + $dbdump + $btrbk + $duplicati + $btrfs + $syncthing),
-    security: {crowdsec: $crowdsec, authelia: $authelia, swag: $swag, ssh: $ssh, ports: $ports}
+    containers: ($containers[0] + {health: $health[0]}),
+    journal: $journal[0],
+    backups: ($paperless[0] + $dbdump[0] + $btrbk[0] + $duplicati[0] + $btrfs[0] + $syncthing[0]),
+    security: {crowdsec: $crowdsec[0], authelia: $authelia[0], swag: $swag[0], ssh: $ssh[0], ports: $ports[0]}
   }' > "$WORK/out.json" || { echo "JSON-Erzeugung fehlgeschlagen" >&2; exit 1; }
 
 TMP_JSON="$OUTPUT_DIR/.${DATE}.json.tmp.$$"
