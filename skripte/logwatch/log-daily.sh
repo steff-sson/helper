@@ -13,11 +13,11 @@ OUTPUT_DIR="${LOGWATCH_OUTPUT_DIR:-$HOME/logwatch}"
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_FILE="$OUTPUT_DIR/${DATE}.txt"
 JSON_FILE="$OUTPUT_DIR/${DATE}.json"
-DOCKER_SINCE=$(date -d "yesterday" --iso-8601=seconds)
+# gemeinsames 24-h-Fenster aller Collector (identisch zu "since" im JSON)
+DOCKER_SINCE=$(date -d "@$((NOW_EPOCH - 86400))" --iso-8601=seconds)
 SINCE_EPOCH=$(date -d "$DOCKER_SINCE" +%s)
 SINCE_NGINX=$(date -d "$DOCKER_SINCE" +%Y%m%d%H%M%S)
 CS_SINCE="$(( (NOW_EPOCH - SINCE_EPOCH + 3599) / 3600 ))h"
-SINCE="yesterday"   # journalctl-Fenster (unverändert zur bisherigen .txt)
 
 # ── Konstanten: Schwellwerte, Container, Pfade ─────────────────────
 PAPERLESS_UNITS="paperless-backup.service paperless-backup-db.service"
@@ -121,10 +121,33 @@ mkdir -p "$WORK/containers"
 : > "$WORK/collector_errors"
 
 # ── Normalisierung (awk, gawk) ─────────────────────────────────────
-# Eingabe je Zeile: P1<TAB>P2<TAB>Rohnachricht (keine Tabs in Rohnachricht)
-# Ausgabe je Muster: count<TAB>P1<TAB>P2<TAB>pattern<TAB>sample
+# Eingabe je Zeile: P1<TAB>P2<TAB>Rohnachricht<TAB>TS (ISO-8601 mit Offset, leer wenn unbekannt)
+#                   (keine Tabs in Rohnachricht)
+# Ausgabe je Muster: count<TAB>P1<TAB>P2<TAB>pattern<TAB>sample<TAB>last_seen (ISO lokal, leer wenn unbekannt)
 # shellcheck disable=SC2016  # awk-Programm, bewusst single-quoted
 NORM_AWK='
+# ISO-8601 -> Epoch (reine Arithmetik, Offset berücksichtigt); 0 wenn nicht parsbar
+function ts2ep(s,   y, mo, d, H, M, S, rest, off, sg, era, yoe, doy, doe) {
+  if (s !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}/) return 0
+  y = substr(s, 1, 4) + 0; mo = substr(s, 6, 2) + 0; d = substr(s, 9, 2) + 0
+  H = substr(s, 12, 2) + 0; M = substr(s, 15, 2) + 0; S = substr(s, 18, 2) + 0
+  rest = substr(s, 20); sub(/^\.[0-9]+/, "", rest)
+  off = 0
+  if (rest ~ /^[-+][0-9]{2}:?[0-9]{2}$/) {
+    sg = (substr(rest, 1, 1) == "-") ? -1 : 1
+    off = sg * (substr(rest, 2, 2) * 3600 + substr(rest, length(rest) - 1, 2) * 60)
+  }
+  if (mo <= 2) y--
+  era = int(y / 400); yoe = y - era * 400
+  doy = int((153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5) + d - 1
+  doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+  return (era * 146097 + doe - 719468) * 86400 + H * 3600 + M * 60 + S - off
+}
+# Epoch -> ISO-8601 lokal mit Offset (Format wie generated_at)
+function iso_local(e,   s) {
+  s = strftime("%Y-%m-%dT%H:%M:%S%z", e)
+  return substr(s, 1, length(s) - 2) ":" substr(s, length(s) - 1)
+}
 function norm(s) {
   gsub(/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.,]+(Z|[-+][0-9]{2}:?[0-9]{2})?/, "<ts>", s)
   gsub(/(Mon|Tue|Wed|Thu|Fri|Sat|Sun), /, "<wd>, ", s)   # HTTP-Datum: Wochentag sonst = neues Muster pro Tag
@@ -137,15 +160,15 @@ function norm(s) {
 }
 BEGIN { FS = "\t" }
 {
-  p1 = $1
-  p2 = $2
-  msg = substr($0, length(p1) + length(p2) + 3)
-  key = p1 "\t" p2 "\t" substr(norm(msg), 1, smax)   # gekürzt vor uniq: lange Muster mit gleichem Präfix zählen zusammen
+  msg = $3
+  key = $1 "\t" $2 "\t" substr(norm(msg), 1, smax)   # gekürzt vor uniq: lange Muster mit gleichem Präfix zählen zusammen
   cnt[key]++
   if (!(key in smp)) smp[key] = substr(msg, 1, smax)
+  e = ts2ep($4)
+  if (e > last[key]) last[key] = e                   # max. Zeitstempel je Muster
 }
 END {
-  for (k in cnt) printf "%d\t%s\t%s\n", cnt[k], k, smp[k]
+  for (k in cnt) printf "%d\t%s\t%s\t%s\n", cnt[k], k, smp[k], (last[k] > 0 ? iso_local(last[k]) : "")
 }
 '
 
@@ -657,6 +680,25 @@ ports_collector() {
          process: (if .[3] == "" then null else .[3] end)})'
 }
 
+# ── Namen (additiv, schema 1) ──────────────────────────────────────
+# names_json JSON_DATEI -> {"ip": {"<ip>": "<name>"}, "syncthing_device": {"<id7>": "<name>"}}
+# IP: nur private IPv4 (RFC1918), die als String im JSON vorkommen; Reverse-DNS via getent, ohne Treffer weglassen.
+# Syncthing: Device-Namen aus REST-Config (vorhandener Container-Zugang), Schlüssel = erste 7 Zeichen der ID.
+names_json() {
+  local ip name ipmap='{}' stn='{}' st
+  while IFS= read -r ip; do
+    [ -z "$ip" ] && continue
+    name=$(getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}')
+    [ -z "$name" ] && continue
+    ipmap=$(jq -cn --argjson m "$ipmap" --arg k "$ip" --arg v "$name" '$m + {($k): $v}')
+  done < <(jq -r '[.. | strings | scan("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}")] | unique | .[]
+    | select(test("^(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.)"))' "$1" 2>/dev/null)
+  if st=$(st_get /rest/system/config 2>/dev/null); then
+    stn=$(jq -c '[.devices[]? | select((.name // "") != "") | {key: (.deviceID[0:7]), value: .name}] | from_entries' <<< "$st" 2>/dev/null) || stn='{}'
+  fi
+  jq -cn --argjson ip "$ipmap" --argjson st "$stn" '{ip: $ip, syncthing_device: $st}'
+}
+
 # ── Header ─────────────────────────────────────────────────────────
 HEADER="=== Log-Analyse $DATE (seit $DOCKER_SINCE) ==="
 echo -e "${YELLOW}$HEADER${NC}"
@@ -683,6 +725,7 @@ check_container() {
 
   docker logs --since "$DOCKER_SINCE" --timestamps "$CONTAINER" 2>&1 | \
     grep -iE "$ERR_RE" | grep -vE "$NOISE_FILTER" | tr '\t' ' ' | \
+    sed -E 's/^(([^ ]+) .*)$/\1\t\2/' | \
     sed "s/^/$CONTAINER\t$LABEL\t/" | \
     awk -v smax="$SAMPLE_MAX" "$NORM_AWK" | \
     sort -t $'\t' -k1,1nr | head -n "$PATTERN_MAX" > "$ROWS"
@@ -753,7 +796,8 @@ NOT_RUNNING_JSON=$(printf '%s\n' "${SKIPPED_ARR[@]}" | jq -R -s 'split("\n") | m
 CHECKED=$(( ${#ALL_ARR[@]} - ${#SKIPPED_ARR[@]} ))
 PATTERNS_JSON=$(cat "$WORK"/containers/*.tsv 2>/dev/null | jq -R -s '
   split("\n") | map(select(length > 0) | split("\t")
-    | {container: .[1], group: .[2], count: (.[0] | tonumber), pattern: .[3], sample: .[4]})')
+    | {container: .[1], group: .[2], count: (.[0] | tonumber), pattern: .[3], sample: .[4],
+       last_seen: (.[5] | if . == "" then null else . end)})')
 jq -cn --argjson checked "$CHECKED" --argjson nr "$NOT_RUNNING_JSON" --argjson pat "$PATTERNS_JSON" \
   '{checked: $checked, not_running: $nr, patterns: $pat}' > "$WORK/containers.data"
 
@@ -767,12 +811,13 @@ JOURNAL_JQ='
   | (.MESSAGE | gsub("[\\t\\r\\n]"; " ")) as $msg
   | select($msg | test("kex_exchange|preauth|Connection reset by peer|invalid user") | not)
   | ((._SYSTEMD_UNIT // .SYSLOG_IDENTIFIER // "?") | gsub("[\\t\\r\\n]"; " ")) as $unit
-  | [$unit, ($prio[(.PRIORITY // "3" | tonumber)] // "err"), ($unit + ": " + $msg)]
+  | (try ((.__REALTIME_TIMESTAMP | tonumber) / 1000000 | floor | strftime("%Y-%m-%dT%H:%M:%SZ")) catch "") as $ts
+  | [$unit, ($prio[(.PRIORITY // "3" | tonumber)] // "err"), ($unit + ": " + $msg), $ts]
   | join("\t")
 '
 JOURNAL_OK=1
 JOURNAL_ROWS="$WORK/journal.rows"
-if ! journalctl --since "$SINCE" -p err..emerg -o json --no-pager > "$WORK/journal.json" 2>"$WORK/journal.err"; then
+if ! journalctl --since "$DOCKER_SINCE" -p err..emerg -o json --no-pager > "$WORK/journal.json" 2>"$WORK/journal.err"; then
   JOURNAL_OK=0
 fi
 if [ "$JOURNAL_OK" -eq 1 ]; then
@@ -783,7 +828,8 @@ if [ "$JOURNAL_OK" -eq 1 ]; then
     head -n "$JOURNAL_PATTERN_MAX" > "$JOURNAL_ROWS"
   jq -R -s '
     split("\n") | map(select(length > 0) | split("\t")
-      | {unit: .[1], priority: .[2], count: (.[0] | tonumber), pattern: .[3], sample: .[4]})' \
+      | {unit: .[1], priority: .[2], count: (.[0] | tonumber), pattern: .[3], sample: .[4],
+         last_seen: (.[5] | if . == "" then null else . end)})' \
     < "$JOURNAL_ROWS" > "$WORK/journal.patterns"
   jq -cn --slurpfile p "$WORK/journal.patterns" '{patterns: $p[0]}' > "$WORK/journal.data"
   status_json journal ok
@@ -866,6 +912,14 @@ jq -n \
     backups: ($paperless[0] + $dbdump[0] + $btrbk[0] + $duplicati[0] + $btrfs[0] + $syncthing[0]),
     security: {crowdsec: $crowdsec[0], authelia: $authelia[0], swag: $swag[0], ssh: $ssh[0], ports: $ports[0]}
   }' > "$WORK/out.json" || { echo "JSON-Erzeugung fehlgeschlagen" >&2; exit 1; }
+
+NAMES=$(names_json "$WORK/out.json") || NAMES='{"ip":{},"syncthing_device":{}}'
+if jq --argjson names "$NAMES" '. + {names: $names}' "$WORK/out.json" > "$WORK/out.names.json"; then
+  mv -f "$WORK/out.names.json" "$WORK/out.json"
+else
+  echo "JSON-Erzeugung fehlgeschlagen (names)" >&2
+  exit 1
+fi
 
 TMP_JSON="$OUTPUT_DIR/.${DATE}.json.tmp.$$"
 if ! install -m 600 "$WORK/out.json" "$TMP_JSON" || ! mv -f "$TMP_JSON" "$JSON_FILE"; then

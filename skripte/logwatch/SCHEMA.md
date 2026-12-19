@@ -15,11 +15,11 @@ Exit-Code von log-daily.sh != 0 nur bei Skriptfehler, nicht bei Befunden. JSON w
   "containers": {
     "checked": 52,
     "not_running": ["…"],
-    "patterns": [{"container": "…", "group": "KRITISCH|MEDIA|PAPERLESS|AI|INFRA|APPS", "count": 3, "pattern": "<normalisiert>", "sample": "<Originalzeile, max 300 Zeichen>"}],
+    "patterns": [{"container": "…", "group": "KRITISCH|MEDIA|PAPERLESS|AI|INFRA|APPS", "count": 3, "pattern": "<normalisiert>", "sample": "<Originalzeile, max 300 Zeichen>", "last_seen": "ISO|null"}],
     "health":   [{"container": "…", "restarts": 0, "health": "healthy|unhealthy|starting|none", "oom_killed": false, "exit_code": 0}]
   },
 
-  "journal": { "patterns": [{"unit": "…", "priority": "err|crit|alert|emerg", "count": 1, "pattern": "…", "sample": "…"}] },
+  "journal": { "patterns": [{"unit": "…", "priority": "err|crit|alert|emerg", "count": 1, "pattern": "…", "sample": "…", "last_seen": "ISO|null"}] },
 
   "backups": [{
     "source": "duplicati:<job> | paperless-export | paperless-db | db-dump | btrbk:root | btrbk:daten | btrbk:video | btrfs-scrub | btrfs-balance | syncthing-folder:<id> | syncthing-device:<name>",
@@ -33,11 +33,19 @@ Exit-Code von log-daily.sh != 0 nur bei Skriptfehler, nicht bei Befunden. JSON w
     "swag":     {"vhosts": [{"vhost": "…", "s401": 0, "s403": 0, "s4xx": 0, "s5xx": 0}], "top_4xx_ips": [["1.2.3.4", 40]]},
     "ssh":      {"accepted": [{"user": "…", "ip": "…", "method": "publickey", "time": "ISO"}], "failed_count": 17},
     "ports":    [{"proto": "tcp|udp", "addr": "0.0.0.0", "port": 22, "process": "sshd"}]
+  },
+
+  "names": {
+    "ip": {"192.168.1.10": "nas.lan"},
+    "syncthing_device": {"ABCDEFG": "Laptop"}
   }
 }
 ```
 
 ## Regeln
+- `since` = `generated_at` − 24 h. Alle Collector (Docker-Logs, journalctl, SSH, SWAG, CrowdSec) nutzen dasselbe Fenster.
+- `last_seen` (containers.patterns, journal.patterns): Zeitpunkt des letzten Auftretens des Musters im Fenster, ISO-8601 mit Offset (lokal, Format wie `generated_at`). Quelle: Docker-Zeitstempel (`docker logs --timestamps`) bzw. `__REALTIME_TIMESTAMP` des Journals. `null`, wenn nicht ermittelbar. Max-Zeitstempel je Muster, zählt nicht zum uniq-Schlüssel.
+- `names` (additiv, optional zu verwenden): `ip` = nur private IPv4 (RFC1918), die irgendwo als String im JSON vorkommen, Name per Reverse-DNS (`getent hosts`); ohne Treffer fehlt der Eintrag. `syncthing_device` = Name je Device, Schlüssel = erste 7 Zeichen der Device-ID (nie vollständige ID). Leere Objekte, wenn nichts ermittelbar.
 - Collector-Namen (feste Schlüssel): `containers`, `container_health`, `journal`, `paperless`, `db-dump`, `btrbk`, `duplicati`, `btrfs`, `syncthing`, `crowdsec`, `authelia`, `swag`, `ssh`, `ports`.
 - `paperless`: Unit-Scope dynamisch – User-Unit (`systemctl --user`), wenn dort geladen, sonst System-Unit (Übergangsphase).
 - `db-dump`: User-Unit `db-dump.service` (Result/Exit) + jüngste Dump-Datei unter `~/db-backups/<container>/*.gz` (Alter, Größe > 0). Keine Dump-Datei → failed.
