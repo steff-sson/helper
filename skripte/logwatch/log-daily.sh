@@ -83,7 +83,8 @@ Using.*again after"
 
 AI_NOISE="$GLOBAL_NOISE|\
 Loaded model|inference|sample rate|chunk|silence|wake word|\
-will be retried"
+will be retried|\
+Error fetching metadata|Failed to connect to service.*retrying|Failed to determine cast type"
 
 INFRA_NOISE="$GLOBAL_NOISE|\
 reconnect|keepalive|retain|subscribe|heartbeat|\
@@ -126,6 +127,7 @@ mkdir -p "$WORK/containers"
 NORM_AWK='
 function norm(s) {
   gsub(/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.,]+(Z|[-+][0-9]{2}:?[0-9]{2})?/, "<ts>", s)
+  gsub(/(Mon|Tue|Wed|Thu|Fri|Sat|Sun), /, "<wd>, ", s)   # HTTP-Datum: Wochentag sonst = neues Muster pro Tag
   gsub(/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/, "<uuid>", s)
   gsub(/([0-9]{1,3}\.){3}[0-9]{1,3}/, "<ip>", s)
   gsub(/[0-9A-Fa-f:]*::[0-9A-Fa-f:]*/, "<ip>", s)
@@ -760,6 +762,7 @@ jq -cn --argjson checked "$CHECKED" --argjson nr "$NOT_RUNNING_JSON" --argjson p
 # shellcheck disable=SC2016  # jq-Programm, bewusst single-quoted
 JOURNAL_JQ='
   ["emerg", "alert", "crit", "err"] as $prio
+  | select(.CONTAINER_NAME | not)   # Container-stderr (journald-Treiber, PRIORITY=3) deckt der containers-Collector ab
   | select((.MESSAGE | type) == "string")
   | (.MESSAGE | gsub("[\\t\\r\\n]"; " ")) as $msg
   | select($msg | test("kex_exchange|preauth|Connection reset by peer|invalid user") | not)
