@@ -205,6 +205,57 @@ sd_get() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
 # sd_epoch "Mon 2026-12-14 06:30:28 CET" -> epoch (leer bei leer/unparsbar)
 sd_epoch() { [ -n "$1" ] && date -d "$1" +%s 2>/dev/null; }
 
+# journal_end UNIT [--user] -> "EPOCH<TAB>RESULT" des letzten Abschlusses aus dem Journal (leer, wenn keiner)
+# Erfolg: "Finished …" (39f5…) bzw. "Deactivated successfully" (7ad2…); Fehler: "Failed with result" (d9b3…).
+# Neuester Fehler gewinnt, wenn er nicht älter als der letzte Erfolg ist.
+journal_end() {
+  local sel=(-u "$1") ok bad
+  [ "${2:-}" = --user ] && sel=(--user-unit "$1")
+  ok=$(journalctl "${sel[@]}" MESSAGE_ID=39f53479d3a045ac8e11786248231fbf MESSAGE_ID=7ad2d189f7e94e70a38c781354912448 \
+    -r -n 1 -o json --no-pager 2>/dev/null | jq -r '.__REALTIME_TIMESTAMP // empty')
+  bad=$(journalctl "${sel[@]}" MESSAGE_ID=d9b373ed55a64feb8242e02dbe79a49c \
+    -r -n 1 -o json --no-pager 2>/dev/null | jq -r '.__REALTIME_TIMESTAMP // empty')
+  if [ -n "$bad" ] && { [ -z "$ok" ] || [ "$bad" -ge "$ok" ]; }; then
+    printf '%s\tfailed\n' "$((bad / 1000000))"
+  elif [ -n "$ok" ]; then
+    printf '%s\tsuccess\n' "$((ok / 1000000))"
+  fi
+  return 0
+}
+
+# journal_start UNIT END_EPOCH [--user] -> Epoch des letzten "Starting"-Eintrags vor END_EPOCH (leer, wenn keiner)
+journal_start() {
+  local sel=(-u "$1") ts
+  [ "${3:-}" = --user ] && sel=(--user-unit "$1")
+  ts=$(journalctl "${sel[@]}" MESSAGE_ID=7d4958e842da4a758f6c1cdc7b36dcc5 --until "@$2" \
+    -r -n 1 -o json --no-pager 2>/dev/null | jq -r '.__REALTIME_TIMESTAMP // empty')
+  [ -n "$ts" ] && echo "$((ts / 1000000))"
+  return 0
+}
+
+# unit_end PROPS UNIT [--user] -> setzt END_EPOCH (leer = unbekannt), END_RESULT, END_EXIT, END_SRC
+# systemd-Zeitstempel (ExecMainExitTimestamp) ist leer, wenn die Unit seit dem Boot nicht gelaufen ist
+# (Result meldet dann nur den Default "success") -> Fallback auf den letzten Abschluss im Journal.
+unit_end() {
+  local jl
+  END_RESULT=$(sd_get "$1" Result)
+  END_EXIT=$(sd_get "$1" ExecMainStatus)
+  END_EPOCH=$(sd_epoch "$(sd_get "$1" ExecMainExitTimestamp)")
+  END_SRC=systemd
+  if [ -z "$END_EPOCH" ]; then
+    jl=$(journal_end "$2" "${3:-}")
+    if [ -n "$jl" ]; then
+      IFS=$'\t' read -r END_EPOCH END_RESULT <<< "$jl"
+      END_EXIT=n/a
+      END_SRC=journal
+    fi
+  fi
+  return 0
+}
+
+# end_note -> Hinweis für detail, wenn der Abschluss aus dem Journal stammt
+end_note() { [ "$END_SRC" = journal ] && printf ' (aus Journal)'; return 0; }
+
 # scope_args UNIT -> setzt SCOPE_ARGS=(--user), wenn UNIT als User-Unit geladen ist, sonst leer (System)
 scope_args() {
   SCOPE_ARGS=()
@@ -280,7 +331,7 @@ container_health_collector() {
 
 # ── Collector: Paperless-Backups (systemd, User- oder System-Unit, nur lesen) ──
 paperless_collector() {
-  local entries=() unit source props result exitst ts epoch iso age status last_ok
+  local entries=() unit source props result exitst epoch iso age status last_ok
   for unit in $PAPERLESS_UNITS; do
     case $unit in
       paperless-backup.service) source=paperless-export ;;
@@ -288,10 +339,8 @@ paperless_collector() {
     esac
     scope_args "$unit"   # Übergangsphase: User-Unit bevorzugt, sonst System
     props=$(systemctl "${SCOPE_ARGS[@]}" show "$unit" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
-    result=$(sd_get "$props" Result)
-    exitst=$(sd_get "$props" ExecMainStatus)
-    ts=$(sd_get "$props" ExecMainExitTimestamp)
-    epoch=$(sd_epoch "$ts")
+    unit_end "$props" "$unit" "${SCOPE_ARGS[@]}"
+    result=$END_RESULT; exitst=$END_EXIT; epoch=$END_EPOCH
     iso=""; age=""
     if [ -n "$epoch" ]; then
       iso=$(date -d "@$epoch" --iso-8601=seconds)
@@ -300,27 +349,25 @@ paperless_collector() {
     status=$(svc_status "$result" "$age" "$PAPERLESS_MAX_AGE_H")
     last_ok=""
     [ "$result" = success ] && last_ok=$iso
-    entries+=("$(backup_entry "$source" "$status" "$iso" "$last_ok" "$age" "$PAPERLESS_MAX_AGE_H" "$unit: Result=$result, ExitStatus=$exitst")")
+    entries+=("$(backup_entry "$source" "$status" "$iso" "$last_ok" "$age" "$PAPERLESS_MAX_AGE_H" "$unit: Result=$result$(end_note), ExitStatus=$exitst")")
   done
   json_array "${entries[@]}"
 }
 
 # ── Collector: db-dump (User-Unit + jüngste Dump-Datei) ────────────
 db_dump_collector() {
-  local props result exitst ts epoch iso age status last_ok detail
+  local props result exitst epoch iso age status last_ok detail
   local newest mtime size file dage
   props=$(systemctl --user show "$DB_DUMP_UNIT" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
-  result=$(sd_get "$props" Result)
-  exitst=$(sd_get "$props" ExecMainStatus)
-  ts=$(sd_get "$props" ExecMainExitTimestamp)
-  epoch=$(sd_epoch "$ts")
+  unit_end "$props" "$DB_DUMP_UNIT" --user
+  result=$END_RESULT; exitst=$END_EXIT; epoch=$END_EPOCH
   iso=""; age=""
   if [ -n "$epoch" ]; then
     iso=$(date -d "@$epoch" --iso-8601=seconds)
     age=$(age_h_of "$epoch")
   fi
   status=$(svc_status "$result" "$age" "$DB_DUMP_MAX_AGE_H")
-  detail="$DB_DUMP_UNIT: Result=$result, ExitStatus=$exitst"
+  detail="$DB_DUMP_UNIT: Result=$result$(end_note), ExitStatus=$exitst"
 
   # jüngste Dump-Datei (<container>/<container>-DATUM.*.gz): Mtime, Größe
   newest=$(find "$DB_DUMP_DIR" -mindepth 2 -maxdepth 2 -type f -name '*.gz' \
@@ -347,25 +394,26 @@ db_dump_collector() {
 
 # ── Collector: btrbk (System-Units; ERROR/aborted im Journal des letzten Laufs) ──
 btrbk_collector() {
-  local entries=() name unit thr props result exitst end_ts start_ep epoch iso age
+  local entries=() name unit thr props result exitst start_ep epoch iso age
   local status last_ok detail jout errs
   for name in $BTRBK_UNITS; do
     unit="btrbk-$name.service"
     thr=$BTRBK_MAX_AGE_H
     [ "$name" = video ] && thr=$BTRBK_VIDEO_MAX_AGE_H
     props=$(systemctl show "$unit" -p Result,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp) || return 1
-    result=$(sd_get "$props" Result)
-    exitst=$(sd_get "$props" ExecMainStatus)
+    unit_end "$props" "$unit"
+    result=$END_RESULT; exitst=$END_EXIT; epoch=$END_EPOCH
     start_ep=$(sd_epoch "$(sd_get "$props" ExecMainStartTimestamp)")
-    end_ts=$(sd_get "$props" ExecMainExitTimestamp)
-    epoch=$(sd_epoch "$end_ts")
+    if [ -z "$start_ep" ] && [ -n "$epoch" ] && [ "$END_SRC" = journal ]; then
+      start_ep=$(journal_start "$unit" "$epoch")
+    fi
     iso=""; age=""
     if [ -n "$epoch" ]; then
       iso=$(date -d "@$epoch" --iso-8601=seconds)
       age=$(age_h_of "$epoch")
     fi
     status=$(svc_status "$result" "$age" "$thr")
-    detail="$unit: Result=$result, ExitStatus=$exitst"
+    detail="$unit: Result=$result$(end_note), ExitStatus=$exitst"
 
     if [ -n "$epoch" ]; then
       if jout=$(journalctl -u "$unit" --since "@$(( ${start_ep:-$epoch} - 60 ))" \
@@ -468,16 +516,15 @@ duplicati_read() {
 
 # ── Collector: btrfs-Scrub/Balance ─────────────────────────────────
 btrfs_collector() {
-  local entries=() u props result ts tprops epoch iso age status last_ok summary detail
+  local entries=() u props result tprops epoch iso age status last_ok summary detail
   for u in $BTRFS_UNITS; do
-    props=$(systemctl show "$u.service" -p Result,ExecMainExitTimestamp) || return 1
-    result=$(sd_get "$props" Result)
-    ts=$(sd_get "$props" ExecMainExitTimestamp)
-    if [ -z "$ts" ]; then
+    props=$(systemctl show "$u.service" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
+    unit_end "$props" "$u.service"
+    result=$END_RESULT; epoch=$END_EPOCH
+    if [ -z "$epoch" ]; then
       tprops=$(systemctl show "$u.timer" -p LastTriggerUSec) || return 1
-      ts=$(sd_get "$tprops" LastTriggerUSec)
+      epoch=$(sd_epoch "$(sd_get "$tprops" LastTriggerUSec)")
     fi
-    epoch=$(sd_epoch "$ts")
     iso=""; age=""
     if [ -n "$epoch" ]; then
       iso=$(date -d "@$epoch" --iso-8601=seconds)
@@ -490,7 +537,7 @@ btrfs_collector() {
       summary=$(journalctl -u "$u.service" --since "@$((epoch - 3600))" --until "@$((epoch + 86400))" \
         -o cat --no-pager 2>/dev/null | grep -i 'error summary' | tail -n 1)
     fi
-    detail="Result=$result"
+    detail="Result=$result$(end_note)"
     if [ -n "$summary" ]; then
       detail="$detail; $(printf '%s' "$summary" | head -c 200)"
       if printf '%s' "$summary" | grep -Eq '=[1-9][0-9]*'; then
