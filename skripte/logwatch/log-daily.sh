@@ -253,8 +253,35 @@ unit_end() {
   return 0
 }
 
-# end_note -> Hinweis für detail, wenn der Abschluss aus dem Journal stammt
-end_note() { [ "$END_SRC" = journal ] && printf ' (aus Journal)'; return 0; }
+# timer_last UNIT [--user] -> Epoch des letzten Triggers von UNIT.timer (leer, wenn keiner)
+timer_last() {
+  local sel=()
+  [ "${2:-}" = --user ] && sel=(--user)
+  sd_epoch "$(systemctl "${sel[@]}" show "${1%.service}.timer" -p LastTriggerUSec --value 2>/dev/null)"
+  return 0
+}
+
+# timer_fallback UNIT [--user] -> nur wenn noch kein Abschluss bekannt: END_EPOCH aus Timer-Trigger,
+# END_RESULT=unknown (Trigger ist kein Ergebnis; systemd-Default Result=success wäre kein Nachweis)
+timer_fallback() {
+  [ -n "$END_EPOCH" ] && return 0
+  END_EPOCH=$(timer_last "$@")
+  if [ -n "$END_EPOCH" ]; then
+    END_RESULT=unknown
+    END_EXIT=n/a
+    END_SRC=timer
+  fi
+  return 0
+}
+
+# end_note -> Hinweis für detail, wenn der Abschluss nicht aus systemd-Zeitstempeln stammt
+end_note() {
+  case $END_SRC in
+    journal) printf ' (aus Journal)' ;;
+    timer) printf ' (nur Timer-Trigger, kein Ergebnis)' ;;
+  esac
+  return 0
+}
 
 # scope_args UNIT -> setzt SCOPE_ARGS=(--user), wenn UNIT als User-Unit geladen ist, sonst leer (System)
 scope_args() {
@@ -279,7 +306,7 @@ age_status() {
 
 # svc_status RESULT AGE_H THRESHOLD_H -> ok|stale|failed|unknown
 svc_status() {
-  if [ -z "$2" ]; then
+  if [ -z "$2" ] || [ "$1" = unknown ]; then
     echo unknown
   elif [ "$1" != success ]; then
     echo failed
@@ -340,6 +367,7 @@ paperless_collector() {
     scope_args "$unit"   # Übergangsphase: User-Unit bevorzugt, sonst System
     props=$(systemctl "${SCOPE_ARGS[@]}" show "$unit" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
     unit_end "$props" "$unit" "${SCOPE_ARGS[@]}"
+    timer_fallback "$unit" "${SCOPE_ARGS[@]}"
     result=$END_RESULT; exitst=$END_EXIT; epoch=$END_EPOCH
     iso=""; age=""
     if [ -n "$epoch" ]; then
@@ -360,6 +388,7 @@ db_dump_collector() {
   local newest mtime size file dage
   props=$(systemctl --user show "$DB_DUMP_UNIT" -p Result,ExecMainStatus,ExecMainExitTimestamp) || return 1
   unit_end "$props" "$DB_DUMP_UNIT" --user
+  timer_fallback "$DB_DUMP_UNIT" --user
   result=$END_RESULT; exitst=$END_EXIT; epoch=$END_EPOCH
   iso=""; age=""
   if [ -n "$epoch" ]; then
@@ -402,6 +431,7 @@ btrbk_collector() {
     [ "$name" = video ] && thr=$BTRBK_VIDEO_MAX_AGE_H
     props=$(systemctl show "$unit" -p Result,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp) || return 1
     unit_end "$props" "$unit"
+    timer_fallback "$unit"
     result=$END_RESULT; exitst=$END_EXIT; epoch=$END_EPOCH
     start_ep=$(sd_epoch "$(sd_get "$props" ExecMainStartTimestamp)")
     if [ -z "$start_ep" ] && [ -n "$epoch" ] && [ "$END_SRC" = journal ]; then
