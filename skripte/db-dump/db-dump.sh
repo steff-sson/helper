@@ -102,7 +102,10 @@ dump_container() {
     rm -f "$tmp"; FAILED+=("$c"); return
   fi
 
-  mv -f "$tmp" "$final"
+  if ! mv -f "$tmp" "$final"; then
+    err "[$c] Verschieben nach $final fehlgeschlagen. Verworfen."
+    rm -f "$tmp"; FAILED+=("$c"); return
+  fi
   rm -f "$errlog"
   info "[$c] OK: $final ($(du -h "$final" | cut -f1))"
   OK+=("$c")
