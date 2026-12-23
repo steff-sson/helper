@@ -22,6 +22,10 @@ if [ -n "${JOURNAL_STREAM:-}" ]; then ERR_PREFIX="<3>"; else ERR_PREFIX=""; fi
 info() { echo "$*"; }
 err()  { echo "${ERR_PREFIX}FEHLER: $*"; }
 
+# Nur ein Lauf gleichzeitig (Timer und manueller Start); Lock fällt mit dem Prozess weg
+exec 9>"$DUMP_DIR/.db-dump.lock"
+flock -n 9 || { err "Anderer db-dump-Lauf läuft bereits – abgebrochen."; exit 1; }
+
 # ── Dump-Befehle (laufen im Container, Passwörter verlassen den Container nicht) ──
 # Hilfsfunktion: erste gesetzte Quelle aus VAR, VAR_FILE, FILE__VAR
 RESOLVE='resolve() { for v in "$@"; do
