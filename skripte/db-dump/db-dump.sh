@@ -80,7 +80,8 @@ dump_container() {
 
   info "[$c] Dump startet ($type) …"
   docker exec "$c" sh -c "$cmd" 2>"$errlog" | gzip > "$tmp"
-  local rc=${PIPESTATUS[0]}
+  local rc=${PIPESTATUS[0]} grc=${PIPESTATUS[1]}
+  [ "$rc" -eq 0 ] && rc=$grc
 
   if [ "$rc" -ne 0 ]; then
     case $rc in
