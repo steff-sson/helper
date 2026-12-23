@@ -112,6 +112,7 @@ dump_container() {
 }
 
 # ── Container erkennen ─────────────────────────────────────────────
+containers=$(docker ps --format '{{.Names}}\t{{.Image}}') || { err "docker ps fehlgeschlagen – keine Container geprüft."; exit 1; }
 while IFS=$'\t' read -r name image; do
   base=${image##*/}; base=${base%%[:@]*}
   case $base in
@@ -119,7 +120,9 @@ while IFS=$'\t' read -r name image; do
     postgres|postgis)  dump_container "$name" pg ;;
     mongo)             dump_container "$name" mongo ;;
   esac
-done < <(docker ps --format '{{.Names}}\t{{.Image}}')
+done <<< "$containers"
+
+[ $(( ${#OK[@]} + ${#FAILED[@]} )) -gt 0 ] || { err "Kein Datenbank-Container erkannt (mariadb/mysql, postgres/postgis, mongo) – nichts gesichert."; exit 1; }
 
 info "Fertig: ${#OK[@]} OK${OK[*]:+ (${OK[*]})}, ${#FAILED[@]} fehlgeschlagen${FAILED[*]:+ (${FAILED[*]})}"
 [ ${#FAILED[@]} -eq 0 ]
