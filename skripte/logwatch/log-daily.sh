@@ -112,9 +112,8 @@ else
   RED='' GREEN='' YELLOW='' NC=''
 fi
 
-# ── Arbeitsverzeichnis (Temp unter ~/tmp, wird beim Exit entfernt) ─
-mkdir -p "$HOME/tmp"
-WORK=$(mktemp -d "$HOME/tmp/logwatch-run.XXXXXX") || { echo "mktemp fehlgeschlagen" >&2; exit 1; }
+# ── Arbeitsverzeichnis (Temp unter /tmp, wird beim Exit entfernt) ─
+WORK=$(mktemp -d "/tmp/logwatch-run.XXXXXX") || { echo "mktemp fehlgeschlagen" >&2; exit 1; }
 chmod 700 "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/containers"
@@ -471,7 +470,7 @@ btrbk_collector() {
 # ── Collector: Duplicati (Job-DB per docker cp, read-only, danach gelöscht) ──
 duplicati_collector() {
   local dir db out rc
-  dir=$(mktemp -d "$HOME/tmp/logwatch-dup-XXXX") || return 1
+  dir=$(mktemp -d "/tmp/logwatch-dup-XXXX") || return 1
   chmod 700 "$dir"
   db="$dir/Duplicati-server.sqlite"
   if ! docker cp "$DUPLICATI_CONTAINER:$DUPLICATI_DB" "$db" >/dev/null 2>&1; then
