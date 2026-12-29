@@ -1,0 +1,8 @@
+[Unit]
+Description=ssd-messung Timer (alle 10 Minuten)
+
+[Timer]
+OnCalendar=*:0/10
+
+[Install]
+WantedBy=timers.target

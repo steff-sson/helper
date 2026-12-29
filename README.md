@@ -208,6 +208,23 @@ systemctl --user enable --now restart-duplicati.timer
 
 Zeitplan: Dienstag 09:00, `Persistent=true`. Voraussetzung: Linger (siehe log-daily).
 
+### ssd-messung
+`skripte/ssd-messung/ssd-messung.py` sichert alle 10 Minuten die Schreibzähler der NVMe (SMART, Kernel, je Dienst und Container) nach `~/.local/state/ssd-messung/messung.jsonl`. Braucht kein Root. Neustarts von Server und Containern rechnet die Auswertung heraus; verloren geht dabei höchstens der Abschnitt seit der letzten Messung.
+
+Auswerten: `skripte/ssd-messung/ssd-messung.py auswerten`
+
+#### Installation
+
+```
+cp skripte/ssd-messung/ssd-messung.service skripte/ssd-messung/ssd-messung.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now ssd-messung.timer
+```
+
+Abschalten: `systemctl --user disable --now ssd-messung.timer`
+
+Voraussetzung: Linger (siehe log-daily).
+
 ### languagetool
 `restart-languagetool` startet den LanguageTool-Container täglich um 03:00 neu (`docker compose restart languagetool` in `~/docker`).
 

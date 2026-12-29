@@ -1,0 +1,8 @@
+[Unit]
+Description=SSD-Schreiblast messen (Zählerstände sichern)
+
+[Service]
+Type=oneshot
+Nice=10
+TimeoutStartSec=120
+ExecStart=/home/stef/github/helper/skripte/ssd-messung/ssd-messung.py messen
